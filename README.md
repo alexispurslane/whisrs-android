@@ -13,4 +13,11 @@ nix develop --command bash -c 'gradle testDebugUnitTest --no-daemon'
 nix develop --command bash -c 'gradle assembleDebug -Pwhisrs.defaultServerUrl=ws://your-host.your-tailnet.ts.net:8772/realtime --no-daemon'
 ```
 
+Optional Gradle build properties:
+
+- `-Pwhisrs.defaultServerUrl=<ws://host:port/realtime>` — baked-in default Realtime WebSocket URL (any `ws://` host is automatically added to the generated `network_security_config.xml`)
+- `-Pwhisrs.defaultModel=<model-id>` — baked-in default model identifier
+- `-Pwhisrs.knownModels=<m1,m2,...>` — comma-separated model chips shown in Settings
+- `-Pwhisrs.cleartextDomains=<h1,h2,...>` — extra VPN hosts or domains permitted for cleartext `ws://` traffic (in addition to `ts.net` and loopback)
+
 The debug APK writes to `app/build/outputs/apk/debug/app-debug.apk`.

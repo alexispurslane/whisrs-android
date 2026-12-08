@@ -8,12 +8,16 @@ val DEFAULT_MODEL: String = BuildConfig.DEFAULT_MODEL
 const val DEFAULT_AUTO_STOP_SILENCE_MS = 0L
 const val MIN_NON_ZERO_AUTO_STOP_MS = 1000L
 
-val KNOWN_MODELS = listOf(
-    "sov-transcribe-1",
-    "nemotron-en",
-    "parakeet-tdt-clause",
-    "parakeet-eou",
-)
+fun parseKnownModels(raw: String, fallback: String = DEFAULT_MODEL): List<String> {
+    val parsed = raw
+        .split(',')
+        .map(String::trim)
+        .filter(String::isNotEmpty)
+        .distinct()
+    return if (parsed.isNotEmpty()) parsed else listOf(fallback)
+}
+
+val KNOWN_MODELS: List<String> = parseKnownModels(BuildConfig.KNOWN_MODELS, DEFAULT_MODEL)
 
 /**
  * Connection and behavior settings for a Realtime dictation session.

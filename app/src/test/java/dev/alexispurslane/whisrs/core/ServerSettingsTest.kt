@@ -75,4 +75,16 @@ class ServerSettingsTest {
         assertTrue(result is ValidationResult.Valid)
         assertEquals(1000L, (result as ValidationResult.Valid).normalized.autoStopSilenceMs)
     }
+
+    @Test
+    fun parsesKnownModelsAndFallsBackWhenEmpty() {
+        assertEquals(
+            listOf("lfm3-audio-tidy", "lfm3-audio", "parakeet-eou"),
+            parseKnownModels(" lfm3-audio-tidy, , lfm3-audio , lfm3-audio-tidy , parakeet-eou ")
+        )
+        assertEquals(
+            listOf("lfm3-audio-tidy"),
+            parseKnownModels(" ,  ", fallback = "lfm3-audio-tidy")
+        )
+    }
 }
