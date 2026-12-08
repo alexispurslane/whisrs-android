@@ -54,6 +54,35 @@ class RealtimeWireTest {
     }
 
     @Test
+    fun decodesTranscriptionDeltaAndCompletedWithRetroactiveFields() {
+        val delta = RealtimeWire.decodeServerEvent(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-2","delta":"although that helps","delete_suffix":"them.","replace_text":"them, although that helps"}"""
+        )
+        assertEquals(
+            ServerEvent.TranscriptionDelta(
+                itemId = "item-2",
+                delta = "although that helps",
+                deleteSuffix = "them.",
+                replaceText = "them, although that helps",
+            ),
+            delta,
+        )
+
+        val completed = RealtimeWire.decodeServerEvent(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"although that helps","delete_suffix":"them.","replace_text":"them, although that helps"}"""
+        )
+        assertEquals(
+            ServerEvent.TranscriptionCompleted(
+                itemId = "item-2",
+                transcript = "although that helps",
+                deleteSuffix = "them.",
+                replaceText = "them, although that helps",
+            ),
+            completed,
+        )
+    }
+
+    @Test
     fun decodesNestedServerErrorMessage() {
         val event = RealtimeWire.decodeServerEvent(
             """{"type":"error","error":{"message":"Unknown model 'bad'"}}"""

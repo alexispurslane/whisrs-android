@@ -353,7 +353,7 @@ class VoiceImeService :
                         onMessage = { text ->
                             mainHandler.post {
                                 val active = session ?: return@post
-                                val before = currentInputConnection?.getTextBeforeCursor(8, 0)
+                                val before = currentInputConnection?.getTextBeforeCursor(BEFORE_CURSOR_LOOKBACK_CHARS, 0)
                                 dispatchActions(active.onServerMessage(text, before))
                                 syncState()
                             }
@@ -377,6 +377,22 @@ class VoiceImeService :
                 }
                 is SessionAction.DeleteBeforeCursor -> {
                     currentInputConnection?.deleteSurroundingText(action.charCount, 0)
+                }
+                is SessionAction.ReplaceBeforeCursor -> {
+                    val ic = currentInputConnection
+                    if (ic != null) {
+                        ic.beginBatchEdit()
+                        try {
+                            if (action.deleteCharCount > 0) {
+                                ic.deleteSurroundingText(action.deleteCharCount, 0)
+                            }
+                            if (action.text.isNotEmpty()) {
+                                ic.commitText(action.text, 1)
+                            }
+                        } finally {
+                            ic.endBatchEdit()
+                        }
+                    }
                 }
                 is SessionAction.ReturnToPreviousIme -> {
                     mainHandler.removeCallbacks(stopTimeoutRunnable)
@@ -407,5 +423,6 @@ class VoiceImeService :
     private companion object {
         const val STOP_GRACE_MS = 4500L
         const val FEEDBACK_DURATION_MS = 1600L
+        const val BEFORE_CURSOR_LOOKBACK_CHARS = 512
     }
 }

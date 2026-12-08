@@ -26,6 +26,7 @@ sealed interface SessionAction {
     data object StopMic : SessionAction
     data class CommitText(val text: String) : SessionAction
     data class DeleteBeforeCursor(val charCount: Int) : SessionAction
+    data class ReplaceBeforeCursor(val deleteCharCount: Int, val text: String) : SessionAction
     data object ReturnToPreviousIme : SessionAction
 }
 
@@ -35,8 +36,8 @@ sealed interface SessionAction {
  * Invariants verified by [checkInvariants]:
  * 1. `earlyAudioQueue` is empty unless [state] is [SessionState.Connecting].
  * 2. `earlyAudioQueue.size <= maxBufferedChunks`.
- * 3. `clausesCommitted >= 0` and `lastCommittedCharCount >= 0`.
- * 4. Whenever [state] is [SessionState.Listening], `canUndoLastClause == (lastCommittedCharCount > 0)`
+ * 3. `clausesCommitted >= 0` and `lastUndoDeleteCount >= 0`.
+ * 4. Whenever [state] is [SessionState.Listening], `canUndoLastClause == hasUndoableClause`
  *    and `audioLevel` is within `0f..1f`.
  * 5. `continuousSilenceMs >= 0` and `continuousSilenceMs == 0` while `hasHeardSpeech` is false.
  */
@@ -57,9 +58,14 @@ class DictationSession(
     private var lastClause = ""
     private var activeItemId: String? = null
     private var committedRawForItem = ""
-    private var lastCommittedCharCount = 0
+    private var retroactiveAppliedForItem = false
+    private var lastUndoDeleteCount = 0
+    private var lastUndoRestoreText = ""
     private var hasHeardSpeech = false
     private var continuousSilenceMs = 0L
+
+    private val hasUndoableClause: Boolean
+        get() = lastUndoDeleteCount > 0 || lastUndoRestoreText.isNotEmpty()
 
     /** Validates settings, starts mic capture immediately, and requests a WebSocket connection. */
     fun start(): List<SessionAction> {
@@ -189,14 +195,20 @@ class DictationSession(
         return listOf(SessionAction.CloseSocket, SessionAction.ReturnToPreviousIme)
     }
 
-    /** Deletes the exact characters inserted by the most recent clause while listening. */
+    /** Undoes the most recent clause while listening, restoring any retroactively deleted suffix. */
     fun onUndoLastClause(): List<SessionAction> {
         val current = state as? SessionState.Listening ?: return emptyList()
-        if (lastCommittedCharCount <= 0) return emptyList()
-        val count = lastCommittedCharCount
-        lastCommittedCharCount = 0
+        if (!hasUndoableClause) return emptyList()
+        val deleteCount = lastUndoDeleteCount
+        val restoreText = lastUndoRestoreText
+        lastUndoDeleteCount = 0
+        lastUndoRestoreText = ""
         state = current.copy(canUndoLastClause = false)
-        return listOf(SessionAction.DeleteBeforeCursor(count))
+        return if (restoreText.isNotEmpty()) {
+            listOf(SessionAction.ReplaceBeforeCursor(deleteCharCount = deleteCount, text = restoreText))
+        } else {
+            listOf(SessionAction.DeleteBeforeCursor(deleteCount))
+        }
     }
 
     /** Cancels everything cleanly and returns control to the previous keyboard. */
@@ -222,7 +234,7 @@ class DictationSession(
             }
         }
         check(clausesCommitted >= 0) { "clausesCommitted must be non-negative" }
-        check(lastCommittedCharCount >= 0) { "lastCommittedCharCount must be non-negative" }
+        check(lastUndoDeleteCount >= 0) { "lastUndoDeleteCount must be non-negative" }
         check(continuousSilenceMs >= 0L) { "continuousSilenceMs must be non-negative" }
         if (!hasHeardSpeech) {
             check(continuousSilenceMs == 0L) { "continuousSilenceMs must stay 0 before speech" }
@@ -232,7 +244,7 @@ class DictationSession(
             is SessionState.Listening -> {
                 check(current.audioLevel in 0f..1f)
                 check(current.clausesCommitted == clausesCommitted)
-                check(current.canUndoLastClause == (lastCommittedCharCount > 0))
+                check(current.canUndoLastClause == hasUndoableClause)
             }
             is SessionState.Stopping -> check(current.clausesCommitted == clausesCommitted)
             is SessionState.Idle, is SessionState.Failed -> Unit
@@ -251,7 +263,7 @@ class DictationSession(
             audioLevel = current.audioLevel,
             clausesCommitted = clausesCommitted,
             lastClause = lastClause,
-            canUndoLastClause = lastCommittedCharCount > 0,
+            canUndoLastClause = hasUndoableClause,
         )
         return flushed
     }
@@ -261,18 +273,34 @@ class DictationSession(
         textBeforeCursor: CharSequence?,
     ): List<SessionAction> {
         if (state !is SessionState.Listening && state !is SessionState.Stopping) return emptyList()
-        if (event.delta.isEmpty()) return emptyList()
+        if (event.delta.isEmpty() && event.deleteSuffix.isEmpty()) return emptyList()
+
+        if (event.deleteSuffix.isNotEmpty() && activeItemId != event.itemId) {
+            activeItemId = event.itemId
+            committedRawForItem = event.delta.trim()
+            retroactiveAppliedForItem = true
+            val action = planRetroactiveOrFallback(
+                deleteSuffix = event.deleteSuffix,
+                replaceText = event.replaceText,
+                fallbackText = committedRawForItem,
+                textBeforeCursor = textBeforeCursor,
+            ) ?: return emptyList()
+            updateActiveClauseView(committedRawForItem.ifEmpty { event.replaceText.trim() })
+            return listOf(action)
+        }
 
         val commitText = if (activeItemId != event.itemId) {
             val formatted = TextCommitFormatter.formatClauseForCommit(textBeforeCursor, event.delta)
             if (formatted.isEmpty()) return emptyList()
             activeItemId = event.itemId
             committedRawForItem = event.delta.trim()
-            lastCommittedCharCount = formatted.length
+            retroactiveAppliedForItem = false
+            lastUndoDeleteCount = formatted.length
+            lastUndoRestoreText = ""
             formatted
         } else {
             committedRawForItem += event.delta
-            lastCommittedCharCount += event.delta.length
+            lastUndoDeleteCount += event.delta.length
             event.delta
         }
 
@@ -290,20 +318,35 @@ class DictationSession(
         val actions = mutableListOf<SessionAction>()
 
         if (activeItemId == event.itemId) {
-            val suffix = TextCommitFormatter.incrementalSuffix(committedRawForItem, normalized)
-            if (suffix.isNotEmpty()) {
-                actions.add(SessionAction.CommitText(suffix))
-                lastCommittedCharCount += suffix.length
+            if (!retroactiveAppliedForItem) {
+                val suffix = TextCommitFormatter.incrementalSuffix(committedRawForItem, normalized)
+                if (suffix.isNotEmpty()) {
+                    actions.add(SessionAction.CommitText(suffix))
+                    lastUndoDeleteCount += suffix.length
+                }
             }
-            if (normalized.isNotEmpty() || committedRawForItem.isNotEmpty()) {
+            if (normalized.isNotEmpty() || committedRawForItem.isNotEmpty() || event.deleteSuffix.isNotEmpty()) {
                 clausesCommitted++
-                lastClause = normalized.ifEmpty { committedRawForItem }
+                lastClause = normalized.ifEmpty { committedRawForItem.ifEmpty { event.replaceText.trim() } }
+            }
+        } else if (event.deleteSuffix.isNotEmpty()) {
+            val action = planRetroactiveOrFallback(
+                deleteSuffix = event.deleteSuffix,
+                replaceText = event.replaceText,
+                fallbackText = normalized,
+                textBeforeCursor = textBeforeCursor,
+            )
+            if (action != null) {
+                actions.add(action)
+                clausesCommitted++
+                lastClause = normalized.ifEmpty { event.replaceText.trim() }
             }
         } else if (normalized.isNotEmpty()) {
             val formatted = TextCommitFormatter.formatClauseForCommit(textBeforeCursor, normalized)
             if (formatted.isNotEmpty()) {
                 actions.add(SessionAction.CommitText(formatted))
-                lastCommittedCharCount = formatted.length
+                lastUndoDeleteCount = formatted.length
+                lastUndoRestoreText = ""
                 clausesCommitted++
                 lastClause = normalized
             }
@@ -311,13 +354,14 @@ class DictationSession(
 
         activeItemId = null
         committedRawForItem = ""
+        retroactiveAppliedForItem = false
 
         when (val current = state) {
             is SessionState.Listening -> {
                 state = current.copy(
                     clausesCommitted = clausesCommitted,
                     lastClause = lastClause,
-                    canUndoLastClause = lastCommittedCharCount > 0,
+                    canUndoLastClause = hasUndoableClause,
                 )
             }
             is SessionState.Stopping -> {
@@ -329,6 +373,28 @@ class DictationSession(
         }
 
         return actions
+    }
+
+    private fun planRetroactiveOrFallback(
+        deleteSuffix: String,
+        replaceText: String,
+        fallbackText: String,
+        textBeforeCursor: CharSequence?,
+    ): SessionAction? {
+        val beforeStr = textBeforeCursor?.toString().orEmpty()
+        if (beforeStr.endsWith(deleteSuffix)) {
+            lastUndoDeleteCount = replaceText.length
+            lastUndoRestoreText = deleteSuffix
+            return SessionAction.ReplaceBeforeCursor(
+                deleteCharCount = deleteSuffix.length,
+                text = replaceText,
+            )
+        }
+        val formatted = TextCommitFormatter.formatClauseForCommit(textBeforeCursor, fallbackText)
+        if (formatted.isEmpty()) return null
+        lastUndoDeleteCount = formatted.length
+        lastUndoRestoreText = ""
+        return SessionAction.CommitText(formatted)
     }
 
     private fun handleError(message: String): List<SessionAction> {
@@ -361,7 +427,7 @@ class DictationSession(
         if (current is SessionState.Listening) {
             state = current.copy(
                 lastClause = lastClause,
-                canUndoLastClause = lastCommittedCharCount > 0,
+                canUndoLastClause = hasUndoableClause,
             )
         }
     }
@@ -377,7 +443,9 @@ class DictationSession(
         lastClause = ""
         activeItemId = null
         committedRawForItem = ""
-        lastCommittedCharCount = 0
+        retroactiveAppliedForItem = false
+        lastUndoDeleteCount = 0
+        lastUndoRestoreText = ""
         hasHeardSpeech = false
         continuousSilenceMs = 0L
     }

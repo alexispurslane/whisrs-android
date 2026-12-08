@@ -342,6 +342,116 @@ class DictationSessionTest {
     }
 
     @Test
+    fun appliesRetroactiveSuffixEditWhenCursorMatchesAndRestoresItOnUndo() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+
+        // Clause 1
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-1","delta":"when you can afford to train them."}""",
+            textBeforeCursor = "",
+        )
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"when you can afford to train them."}""",
+            textBeforeCursor = "when you can afford to train them.",
+        )
+
+        // Clause 2 retroactively replaces "them." with "them, although that doesn't include"
+        val deltaActions = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-2","delta":"although that doesn't include","delete_suffix":"them.","replace_text":"them, although that doesn't include"}""",
+            textBeforeCursor = "when you can afford to train them.",
+        )
+        assertEquals(
+            listOf(
+                SessionAction.ReplaceBeforeCursor(
+                    deleteCharCount = "them.".length,
+                    text = "them, although that doesn't include",
+                )
+            ),
+            deltaActions,
+        )
+
+        // Matching completed for item-2 must NOT re-apply or duplicate anything.
+        val completedActions = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"although that doesn't include","delete_suffix":"them.","replace_text":"them, although that doesn't include"}""",
+            textBeforeCursor = "when you can afford to train them, although that doesn't include",
+        )
+        assertEquals(emptyList<SessionAction>(), completedActions)
+
+        val listening = session.state as SessionState.Listening
+        assertEquals(2, listening.clausesCommitted)
+        assertTrue(listening.canUndoLastClause)
+
+        // Undo removes the inserted replacement AND restores the deleted "them." suffix!
+        val undoActions = session.onUndoLastClause()
+        assertEquals(
+            listOf(
+                SessionAction.ReplaceBeforeCursor(
+                    deleteCharCount = "them, although that doesn't include".length,
+                    text = "them.",
+                )
+            ),
+            undoActions,
+        )
+        assertFalse((session.state as SessionState.Listening).canUndoLastClause)
+        session.checkInvariants()
+    }
+
+    @Test
+    fun fallsBackToCleanAppendWhenCursorMovedAwayFromDeleteSuffix() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+
+        // User tapped into a different paragraph so textBeforeCursor does NOT end with "them."
+        val deltaActions = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-2","delta":"although that doesn't include","delete_suffix":"them.","replace_text":"them, although that doesn't include"}""",
+            textBeforeCursor = "Different line here.",
+        )
+        assertEquals(
+            listOf(SessionAction.CommitText(" although that doesn't include")),
+            deltaActions,
+        )
+        val completedActions = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"although that doesn't include","delete_suffix":"them.","replace_text":"them, although that doesn't include"}""",
+            textBeforeCursor = "Different line here. although that doesn't include",
+        )
+        assertEquals(emptyList<SessionAction>(), completedActions)
+        session.checkInvariants()
+    }
+
+    @Test
+    fun handlesRetroactiveCompletedWithoutPriorDeltaAndPureDeletion() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+
+        val completedOnly = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"But that's why","delete_suffix":"but","replace_text":"But that's why"}""",
+            textBeforeCursor = "too long. but",
+        )
+        assertEquals(
+            listOf(SessionAction.ReplaceBeforeCursor(deleteCharCount = 3, text = "But that's why")),
+            completedOnly,
+        )
+
+        // Pure retroactive deletion (empty fallback delta, non-empty delete_suffix)
+        val pureDelete = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-3","delta":"","delete_suffix":"why","replace_text":""}""",
+            textBeforeCursor = "too long. But that's why",
+        )
+        assertEquals(
+            listOf(SessionAction.ReplaceBeforeCursor(deleteCharCount = 3, text = "")),
+            pureDelete,
+        )
+        session.checkInvariants()
+    }
+
+    @Test
     fun seededChaoticSoakMaintainsAllInvariantsOverTenThousandTransitions() {
         val seed = 20261207L
         val rng = java.util.Random(seed)
@@ -356,7 +466,7 @@ class DictationSessionTest {
 
         try {
             for (step in 0 until 10_000) {
-                val actions = when (rng.nextInt(12)) {
+                val actions = when (rng.nextInt(13)) {
                     0 -> session.start()
                     1 -> session.onSocketOpened()
                     2 -> session.onAudioChunk(speech, speech.size, 100L)
@@ -377,13 +487,23 @@ class DictationSessionTest {
                     8 -> session.onSocketFailure("network drop")
                     9 -> session.onStopRequested()
                     10 -> session.onStopTimeout()
+                    11 -> {
+                        val id = "item-${itemCounter++}"
+                        session.onServerMessage(
+                            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"$id","delta":"next","delete_suffix":"done.","replace_text":"done, next"}""",
+                            cursorText,
+                        )
+                    }
                     else -> if (rng.nextBoolean()) session.onUndoLastClause() else session.onCancelAndReturn()
                 }
                 for (action in actions) {
                     when (action) {
-                        is SessionAction.CommitText -> cursorText = (cursorText + action.text).takeLast(32)
+                        is SessionAction.CommitText -> cursorText = (cursorText + action.text).takeLast(64)
                         is SessionAction.DeleteBeforeCursor -> {
                             cursorText = cursorText.dropLast(minOf(action.charCount, cursorText.length))
+                        }
+                        is SessionAction.ReplaceBeforeCursor -> {
+                            cursorText = (cursorText.dropLast(minOf(action.deleteCharCount, cursorText.length)) + action.text).takeLast(64)
                         }
                         else -> Unit
                     }

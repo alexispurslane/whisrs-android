@@ -8,8 +8,18 @@ import java.util.Base64
  */
 sealed interface ServerEvent {
     data object SessionUpdated : ServerEvent
-    data class TranscriptionDelta(val itemId: String, val delta: String) : ServerEvent
-    data class TranscriptionCompleted(val itemId: String, val transcript: String) : ServerEvent
+    data class TranscriptionDelta(
+        val itemId: String,
+        val delta: String,
+        val deleteSuffix: String = "",
+        val replaceText: String = "",
+    ) : ServerEvent
+    data class TranscriptionCompleted(
+        val itemId: String,
+        val transcript: String,
+        val deleteSuffix: String = "",
+        val replaceText: String = "",
+    ) : ServerEvent
     data class Error(val message: String) : ServerEvent
     data class Ignored(val type: String) : ServerEvent
 }
@@ -63,10 +73,14 @@ object RealtimeWire {
             "conversation.item.input_audio_transcription.delta" -> ServerEvent.TranscriptionDelta(
                 itemId = obj.optString("item_id", ""),
                 delta = obj.optString("delta", ""),
+                deleteSuffix = obj.optString("delete_suffix", ""),
+                replaceText = obj.optString("replace_text", ""),
             )
             "conversation.item.input_audio_transcription.completed" -> ServerEvent.TranscriptionCompleted(
                 itemId = obj.optString("item_id", ""),
                 transcript = obj.optString("transcript", ""),
+                deleteSuffix = obj.optString("delete_suffix", ""),
+                replaceText = obj.optString("replace_text", ""),
             )
             "error" -> {
                 val nested = obj.optJSONObject("error")?.optString("message", "").orEmpty()
