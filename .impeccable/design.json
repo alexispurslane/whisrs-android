@@ -1,0 +1,170 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-08T16:10:00Z",
+  "title": "Design System: Whisrs Voice for Android",
+  "extensions": {
+    "colorMeta": {
+      "primary": {
+        "role": "primary",
+        "displayName": "Ice Sky Blue (Dark Fallback)",
+        "canonical": "#72BAFF",
+        "tonalRamp": ["#001B36", "#002447", "#0D4A85", "#173D63", "#4A90D9", "#72BAFF", "#A8D4FF", "#D8EBFF"]
+      },
+      "primary-container": {
+        "role": "primary",
+        "displayName": "Deep Harbor Container",
+        "canonical": "#173D63",
+        "tonalRamp": ["#0A1C2E", "#102A45", "#173D63", "#214D7A", "#336699", "#5C8EC2", "#99BFE6", "#D8EBFF"]
+      },
+      "secondary": {
+        "role": "secondary",
+        "displayName": "Muted Steel",
+        "canonical": "#A3BBD4",
+        "tonalRamp": ["#132638", "#25374B", "#344E68", "#4B6885", "#6E8AA6", "#A3BBD4", "#C2D3E5", "#DCE7F3"]
+      },
+      "surface": {
+        "role": "neutral",
+        "displayName": "Deep Slate Ink",
+        "canonical": "#13171D",
+        "tonalRamp": ["#0B0E12", "#101318", "#13171D", "#161B23", "#1B212B", "#222936", "#2B3444", "#5F6D82", "#E7ECF2"]
+      },
+      "error": {
+        "role": "error",
+        "displayName": "Soft Coral Error",
+        "canonical": "#F58282",
+        "tonalRamp": ["#470808", "#541F1F", "#7A2828", "#A83838", "#D15454", "#F58282", "#F9B0B0", "#FFDAD9"]
+      },
+      "light-primary": {
+        "role": "primary",
+        "displayName": "Cobalt Signal (Light Fallback)",
+        "canonical": "#1565C0",
+        "tonalRamp": ["#001E42", "#083A73", "#1565C0", "#2F7ED8", "#5A9EE8", "#8FC0F5", "#C2DEFC", "#D7E8FF"]
+      }
+    },
+    "typographyMeta": {
+      "title-medium": { "displayName": "Title Medium", "purpose": "Settings card headers and permission headings." },
+      "body-large": { "displayName": "Body Large", "purpose": "Setup checklist row titles and empty states." },
+      "body-medium": { "displayName": "Body Medium", "purpose": "Permission body copy, history transcript cards, and URL field input." },
+      "body-small": { "displayName": "Body Small", "purpose": "Setup subtitles, prefix-ellipsized floating live preview chip, validation/cleartext warnings, and probe feedback." },
+      "label-large": { "displayName": "Label Large", "purpose": "IME status header labels and overlay notice copy." },
+      "label-medium": { "displayName": "Label Medium", "purpose": "Floating pill status text, push-to-talk release hints, and Editor quick-dictate chip." },
+      "label-small": { "displayName": "Label Small", "purpose": "History metadata, push-to-talk chip labels, and compact keyboard/clipboard key labels." },
+      "mono-input": { "displayName": "Monospace Input", "purpose": "Realtime WebSocket URL input field and model identifiers." }
+    },
+    "shadows": [
+      { "name": "overlay-rest", "value": "0 4px 12px rgba(0, 0, 0, 0.24)", "purpose": "Resting elevation (4 dp) for floating idle bubble, active pill, live preview chip, confirm/cancel buttons, and notices." },
+      { "name": "overlay-drag", "value": "0 10px 24px rgba(0, 0, 0, 0.36)", "purpose": "Lifted elevation (10 dp) paired with 1.06x (idle) or 1.02x (wide pill) center scale during overlay drag." }
+    ],
+    "motion": [
+      { "name": "overlay-drag-scale", "value": "spring(dampingRatio=NoBouncy, stiffness=Medium)", "purpose": "Crisp non-overshooting lift under the finger while dragging." },
+      { "name": "overlay-release-spring", "value": "OverlaySpringPhysics(stiffness=380, dampingRatio=0.80)", "purpose": "Carries finger flick momentum into a crisp damped settle on release (snaps immediately when Remove Animations is on)." },
+      { "name": "idle-opacity-fade", "value": "tween(180ms)", "purpose": "Smooth fade between resting idle opacity (0.35..1.0, default 0.72) and full opacity on drag or active capture." },
+      { "name": "state-wait-indicator", "value": "CircularProgressIndicator (static 3 dots when Reduce Motion is on)", "purpose": "Calm finishing indicator respecting reactive system animation scale." }
+    ],
+    "breakpoints": [
+      { "name": "compact-phone", "value": "360dp-430dp" },
+      { "name": "settings-max-width", "value": "600dp" }
+    ]
+  },
+  "components": [
+    {
+      "name": "Floating Idle Bubble",
+      "kind": "button",
+      "refersTo": "idle-bubble",
+      "description": "Edge-tucked squircle with unified mic mark, resting opacity dim, tap-to-toggle, hold-to-talk, and drag-to-snooze.",
+      "html": "<button class=\"ds-idle-bubble\" aria-label=\"Start floating voice dictation\"><svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"currentColor\"><path d=\"M12 14a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v5a3 3 0 0 0 3 3zm5-3a1 1 0 1 0-2 0 3 3 0 0 1-6 0 1 1 0 1 0-2 0 5 5 0 0 0 4 4.9V19H9a1 1 0 1 0 0 2h6a1 1 0 1 0 0-2h-2v-3.1A5 5 0 0 0 17 11z\"/></svg></button>",
+      "css": ".ds-idle-bubble { width: 48px; height: 48px; border-radius: 16px; background: #173D63; color: #D8EBFF; border: 1px solid rgba(95, 109, 130, 0.55); opacity: 0.72; box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: opacity 180ms ease, transform 160ms ease, box-shadow 160ms ease; } .ds-idle-bubble:hover, .ds-idle-bubble:focus-visible { opacity: 1; outline: 2px solid #72BAFF; outline-offset: 2px; } .ds-idle-bubble:active { opacity: 1; transform: scale(1.06); box-shadow: 0 10px 24px rgba(0, 0, 0, 0.36); }"
+    },
+    {
+      "name": "Floating Active Recording Pill",
+      "kind": "custom",
+      "refersTo": "status-pill",
+      "description": "Edge-mirrored three-part floating capture bar (Cancel, pauseable 9-bar waveform pill, primary Confirm) with optional prefix-ellipsized live clause strip.",
+      "html": "<div class=\"ds-pill-stack\"><div class=\"ds-preview-chip\"><span>…we should meet at the New York office.</span></div><div class=\"ds-pill-row\"><button class=\"ds-cancel-btn\" aria-label=\"Cancel dictation\"><svg width=\"20\" height=\"20\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\"><path d=\"M6 6l12 12M18 6L6 18\"/></svg></button><div class=\"ds-status-pill\" role=\"status\"><span class=\"ds-bar\" style=\"height:8px\"></span><span class=\"ds-bar\" style=\"height:14px\"></span><span class=\"ds-bar\" style=\"height:20px\"></span><span class=\"ds-bar\" style=\"height:24px\"></span><span class=\"ds-bar\" style=\"height:17px\"></span><span class=\"ds-bar\" style=\"height:22px\"></span><span class=\"ds-bar\" style=\"height:18px\"></span><span class=\"ds-bar\" style=\"height:12px\"></span><span class=\"ds-bar\" style=\"height:8px\"></span></div><button class=\"ds-confirm-btn\" aria-label=\"Finish and insert transcript\"><svg width=\"22\" height=\"22\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 13l4 4L19 7\"/></svg></button></div></div>",
+      "css": ".ds-pill-stack { display: inline-flex; flex-direction: column; align-items: flex-end; gap: 6px; } .ds-preview-chip { max-width: 320px; padding: 6px 12px; border-radius: 14px; background: #222936; color: #E7ECF2; border: 1px solid rgba(95, 109, 130, 0.5); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24); font-family: Roboto, system-ui, sans-serif; font-size: 12px; white-space: nowrap; overflow: hidden; } .ds-pill-row { display: inline-flex; align-items: center; gap: 8px; } .ds-cancel-btn { width: 48px; height: 48px; border-radius: 999px; background: #222936; color: #E7ECF2; border: 1px solid rgba(95, 109, 130, 0.55); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; } .ds-status-pill { height: 48px; min-width: 128px; padding: 0 14px; border-radius: 999px; background: #222936; border: 1px solid rgba(95, 109, 130, 0.55); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24); display: inline-flex; align-items: center; justify-content: center; gap: 6px; } .ds-bar { width: 3.5px; border-radius: 999px; background: #72BAFF; } .ds-confirm-btn { width: 48px; height: 48px; border-radius: 999px; background: #72BAFF; color: #002447; border: 1px solid rgba(114, 186, 255, 0.35); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24); display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }"
+    },
+    {
+      "name": "Notice Pill",
+      "kind": "chip",
+      "refersTo": "notice-pill",
+      "description": "Transient confirmation, undoable discard, or failure banner rendered inline in the overlay slot.",
+      "html": "<div class=\"ds-notice-pill\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.4\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M5 13l4 4L19 7\"/></svg><span>Discarded</span><button class=\"ds-notice-undo\">Undo</button></div>",
+      "css": ".ds-notice-pill { min-height: 48px; padding: 6px 8px 6px 16px; border-radius: 999px; background: #25374B; color: #DCE7F3; border: 1px solid rgba(95, 109, 130, 0.55); box-shadow: 0 4px 12px rgba(0, 0, 0, 0.24); font-family: Roboto, system-ui, sans-serif; font-size: 14px; font-weight: 500; display: inline-flex; align-items: center; gap: 8px; } .ds-notice-undo { border: none; background: transparent; color: #72BAFF; font-weight: 600; cursor: pointer; padding: 6px 8px; }"
+    },
+    {
+      "name": "Editor Directional Arrow Key",
+      "kind": "button",
+      "refersTo": "editor-arrow-key",
+      "description": "Hold-to-repeat cursor movement tile with clipped ripple and drag-out cancel inside the 4-column IME editor pad.",
+      "html": "<button class=\"ds-arrow-key\" aria-label=\"Move cursor left\"><svg width=\"26\" height=\"26\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2.2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M15 18l-6-6 6-6\"/></svg></button>",
+      "css": ".ds-arrow-key { width: 72px; height: 156px; border-radius: 12px; background: #173D63; color: #D8EBFF; border: none; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: background 120ms ease; } .ds-arrow-key:hover, .ds-arrow-key:focus-visible { background: #1F4E7D; outline: 2px solid #72BAFF; outline-offset: 2px; } .ds-arrow-key:active { background: #72BAFF; color: #002447; }"
+    },
+    {
+      "name": "IME Action Key",
+      "kind": "button",
+      "refersTo": "ime-action-key",
+      "description": "Flat tonal utility key for Keyboard, Edit, Space, Undo, Delete, and Editor clipboard actions.",
+      "html": "<button class=\"ds-ime-key\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M9 14l-4-4 4-4\"/><path d=\"M5 10h11a4 4 0 1 1 0 8h-1\"/></svg><span>Undo</span></button>",
+      "css": ".ds-ime-key { min-height: 48px; padding: 0 12px; border-radius: 10px; background: #222936; color: #E7ECF2; border: none; font-family: Roboto, system-ui, sans-serif; font-size: 11px; font-weight: 500; display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; transition: background 120ms ease; } .ds-ime-key:hover, .ds-ime-key:focus-visible { background: #2B3444; outline: 2px solid #72BAFF; outline-offset: 2px; } .ds-ime-key:active { background: #354052; }"
+    },
+    {
+      "name": "Settings Section Card",
+      "kind": "card",
+      "refersTo": "settings-card",
+      "description": "Flat tonal container grouping Server, Dictation, Scratchpad, and Recent History controls on Settings Home.",
+      "html": "<section class=\"ds-settings-card\"><h3>Server</h3><label class=\"ds-url-field\"><span>Realtime WebSocket URL</span><input type=\"text\" value=\"ws://192.0.2.10:8772/realtime\"/></label></section>",
+      "css": ".ds-settings-card { background: #161B23; border: 1px solid #354052; border-radius: 16px; padding: 16px; display: flex; flex-direction: column; gap: 12px; font-family: Roboto, system-ui, sans-serif; color: #E7ECF2; } .ds-settings-card h3 { margin: 0; font-size: 16px; font-weight: 500; } .ds-url-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #AEBAC9; } .ds-url-field input { font-family: Roboto Mono, ui-monospace, monospace; font-size: 14px; color: #E7ECF2; background: #13171D; border: 1px solid #5F6D82; border-radius: 8px; padding: 12px; } .ds-url-field input:focus-visible { border-color: #72BAFF; outline: 2px solid rgba(114, 186, 255, 0.35); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "The Quiet Instrument",
+    "overview": "Whisrs Voice is an Operate-mode native Android utility built to feel like a calm, precision extension of the OS rather than competing app chrome. On Android 12+, it adopts the user's wallpaper via Material You Dynamic Color; on older releases, it falls back to a cool, low-glare slate-blue palette tuned for ≥3:1 non-text contrast and ≥4.5:1 text contrast across dark and light themes.\n\nInside the Voice IME strip, Editor pad, and Settings Home command center, surfaces stay flat and scannable using Material 3's surfaceContainerLowest..Highest tonal hierarchy and 1 dp hairlines. Ambient elevation appears only where the interface physically floats above other apps—the docked Accessibility bubble, active recording pill, live preview chip, snooze drop zone, and undoable notice.",
+    "keyCharacteristics": [
+      "Native Material Design 3 color roles (surfaceContainer*, primary, secondary, error) and system Roboto type scale, honoring Android 12+ Dynamic Color",
+      "Unified ic_mic brand mark and calm, server-agnostic status grammar shared across Floating Bubble, Voice IME, and Settings Home",
+      "Flat tonal containers inside IME and Settings; ambient elevation reserved strictly for floating overlays",
+      "Zero-loss dictation safeguards: immediate finalized stop, Editor pause/resume, reconnect-and-append retry, two-tap long cancel guard, undoable discard notices, and local Recent Dictation History"
+    ],
+    "rules": [
+      {
+        "name": "The Role-Only Rule",
+        "body": "Never hardcode raw hex values in composables; always reference `MaterialTheme.colorScheme.*` roles so Dynamic Color and light/dark themes adapt automatically.",
+        "section": "colors"
+      },
+      {
+        "name": "The State-by-Role Rule",
+        "body": "Reserve `primary` for active capture or confirm, `secondary` for connecting/paused/neutral status, and `error` strictly for failures or destructive cancel confirmation.",
+        "section": "colors"
+      },
+      {
+        "name": "The System Scale Rule",
+        "body": "Map every text node to `MaterialTheme.typography.*` in `sp`; never hardcode fixed `dp` font sizes.",
+        "section": "typography"
+      },
+      {
+        "name": "The Flat-When-Anchored Rule",
+        "body": "Anchored IME strips and Settings cards use tonal containers (`surfaceContainerLow..Highest`) and 1 dp `outlineVariant` dividers—never drop shadows.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Unclipped Canvas Rule",
+        "body": "Every lifted `WindowManager` overlay must keep `clip = false`, `clipChildren = false`, and enough transparent padding to contain both its `10 dp` shadow spread and drag scale.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do keep every tappable control at a 48×48 dp minimum touch target (expanding hit slop or sizing controls to 48.dp, with at least 8 dp separation where space allows).",
+      "Do observe Android's system animation scale reactively (rememberReduceMotion()) and disable continuous motion and spring bounce when Remove Animations is enabled.",
+      "Do defer high-frequency audio meter reads (levelProvider: () -> Float) inside Canvas draw scopes so 20 Hz mic updates never recompose parent surfaces.",
+      "Do use MaterialTheme.colorScheme roles and MaterialTheme.typography sp styles exclusively so Dynamic Color, Dark Theme, and ≥1.3× system font scaling work without clipping.",
+      "Do keep error copy typed (FailureKind) and server-agnostic, and preserve spoken text across network drops, retries, and cancels."
+    ],
+    "donts": [
+      "Don't ship 40 dp or 44 dp touch targets on icon buttons or floating pill actions without a 48 dp minimum hit target.",
+      "Don't wrap lifted WindowManager overlay states in AnimatedContent fade/scale morphs or animate WRAP_CONTENT window dimensions frame-by-frame—swap overlay states directly instead.",
+      "Don't subscribe an AccessibilityService globally to typeWindowContentChanged.",
+      "Don't add drop shadows to anchored IME keys or Settings cards.",
+      "Don't introduce iOS-style controls, third-party cloud marketing copy, or nested tab hierarchies beyond the two-tab Material 3 NavigationBar (History and Settings)."
+    ]
+  }
+}

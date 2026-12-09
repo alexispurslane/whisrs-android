@@ -2,4 +2,9 @@
 <resources>
     <string name="app_name">Whisrs Voice</string>
     <string name="voice_subtype_label">Whisrs Voice</string>
+    <string name="floating_bubble_service_label">Whisrs Floating Bubble</string>
+    <string name="floating_bubble_service_description">Displays a floating dictation bubble while typing, keeps recording across app switches, and inserts text into the focused field or clipboard when confirmed. Reads only text around the focused cursor when you start dictating; never activates in password fields.</string>
+    <string name="floating_bubble_notification_channel">Floating voice dictation</string>
+    <string name="floating_bubble_recording_notification">Listening · confirm on bubble or stop here</string>
+    <string name="floating_bubble_tile_label">Whisrs Bubble</string>
 </resources>
