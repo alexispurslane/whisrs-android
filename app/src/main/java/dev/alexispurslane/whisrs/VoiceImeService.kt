@@ -44,6 +44,8 @@ import dev.alexispurslane.whisrs.core.DictationCoordinator
 import dev.alexispurslane.whisrs.core.DictationSession
 import dev.alexispurslane.whisrs.core.DictationSurface
 import dev.alexispurslane.whisrs.core.EditAction
+import dev.alexispurslane.whisrs.core.EditorIdentity
+import dev.alexispurslane.whisrs.core.EditorSessionPolicy
 import dev.alexispurslane.whisrs.core.HistoryStatus
 import dev.alexispurslane.whisrs.core.SessionAction
 import dev.alexispurslane.whisrs.core.SessionState
@@ -88,17 +90,10 @@ class VoiceImeService :
     private lateinit var wsClient: RealtimeWebSocketClient
     private lateinit var recorder: PcmAudioRecorder
 
-    private data class EditorFingerprint(
-        val packageName: String?,
-        val fieldId: Int,
-        val fieldName: String?,
-        val inputType: Int,
-    )
-
     private var session: DictationSession? = null
     private val sessionHistoryBuffer = TranscriptBuffer()
     private var activeModelForHistory: String = ""
-    private var activeEditorFingerprint: EditorFingerprint? = null
+    private var activeEditorIdentity: EditorIdentity? = null
     private var activeFieldNoHistory: Boolean = false
     private var trackedCursorEnd: Int = -1
     private val pendingExpectedCursors = ArrayDeque<Int>()
@@ -213,6 +208,7 @@ class VoiceImeService :
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        val wasInputViewVisible = isInputViewVisible
         setInputViewVisible(true)
         syncSystemNavBarAppearance()
         enterAction = resolveEnterAction(info)
@@ -225,20 +221,22 @@ class VoiceImeService :
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         }
 
-        val nextFingerprint = info?.toFingerprint()
-        val sameField = nextFingerprint != null && nextFingerprint == activeEditorFingerprint
-
-        // Preserve live dictation or active Editor mode ONLY when the SAME field restarts input
-        // (e.g., Compose/Chrome selection updates or minor config refreshes).
-        val existing = session
-        val hasLiveSession = existing != null &&
-            existing.state !is SessionState.Idle &&
-            existing.state !is SessionState.Failed
-        if (restarting && sameField && hasRecordAudioPermission() && (hasLiveSession || stripPanel is StripPanel.Editor)) {
+        val nextIdentity = info?.toEditorIdentity()
+        val preserve = EditorSessionPolicy.shouldPreserveActiveSession(
+            wasInputViewVisible = wasInputViewVisible,
+            restarting = restarting,
+            previous = activeEditorIdentity,
+            next = nextIdentity,
+            hasRecordAudioPermission = hasRecordAudioPermission(),
+            sessionState = session?.state,
+            inEditorPanel = stripPanel is StripPanel.Editor,
+        )
+        if (preserve) {
+            activeEditorIdentity = nextIdentity
             syncState()
             return
         }
-        activeEditorFingerprint = nextFingerprint
+        activeEditorIdentity = nextIdentity
         trackedCursorEnd = info?.initialSelEnd ?: -1
         pendingExpectedCursors.clear()
         startFreshSession()
@@ -288,7 +286,7 @@ class VoiceImeService :
         setInputViewVisible(false)
         flushHistoryIfAny()
         teardownActiveSession()
-        activeEditorFingerprint = null
+        activeEditorIdentity = null
         activeFieldNoHistory = false
         trackedCursorEnd = -1
         pendingExpectedCursors.clear()
@@ -326,11 +324,12 @@ class VoiceImeService :
         WindowInsetsControllerCompat(win, win.decorView).isAppearanceLightNavigationBars = !nightMode
     }
 
-    private fun EditorInfo.toFingerprint(): EditorFingerprint = EditorFingerprint(
+    private fun EditorInfo.toEditorIdentity(): EditorIdentity = EditorIdentity(
         packageName = packageName,
         fieldId = fieldId,
         fieldName = fieldName?.toString(),
-        inputType = inputType,
+        isPassword = isPasswordEditor(this),
+        isNoHistory = isNoHistoryEditor(this),
     )
 
     private fun isPasswordEditor(info: EditorInfo?): Boolean {
@@ -841,7 +840,7 @@ class VoiceImeService :
                             mainHandler.post {
                                 if (gen != socketGeneration) return@post
                                 val active = session ?: return@post
-                                dispatchActions(active.onSocketFailure(reason))
+                                dispatchActions(active.onSocketFailure(reason, readCursorContext()))
                                 syncState()
                             }
                         },

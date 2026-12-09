@@ -430,10 +430,16 @@ class FloatingBubbleSession(
     /** Handles transport failure or socket interruption. */
     fun onTransportFailure(reason: String): List<FloatingAction> {
         val active = activeSession ?: return emptyList()
-        isPushToTalk = false
-        cancelConfirmPending = false
+        val reconnectContext = CursorContext(
+            before = buildBeforeLookback(),
+            after = remainingInitialAfter,
+        ).clampedForWire()
         val out = mutableListOf<FloatingAction>()
-        translateSessionActions(active.onSocketFailure(reason), out)
+        translateSessionActions(active.onSocketFailure(reason, reconnectContext), out)
+        if (active.state is SessionState.Failed) {
+            isPushToTalk = false
+            cancelConfirmPending = false
+        }
         syncRecordingState()
         return out
     }

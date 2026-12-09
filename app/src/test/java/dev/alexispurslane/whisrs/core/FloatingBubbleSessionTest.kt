@@ -208,13 +208,21 @@ class FloatingBubbleSessionTest {
         assertTrue(timeoutActions.contains(FloatingAction.DeliverTranscript("First part.")))
         assertEquals(BubbleOverlayState.Ready, bubble.state)
 
-        // Network failure mid-dictation keeps Failed pill so user can still salvage via check.
+        // Network failure mid-dictation first attempts a 1-shot transparent reconnect (keeping mic
+        // running), then transitions to Failed if the reconnect also drops so the user can salvage.
         bubble.onStartTapped(ServerSettings())
         bubble.onSocketOpened()
         bubble.onServerMessage("""{"type":"session.updated"}""")
         bubble.onServerMessage(
             """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"Saved before drop."}""",
         )
+        val reconnectActions = bubble.onTransportFailure("VPN reset")
+        assertEquals(
+            listOf(FloatingAction.CloseSocket, FloatingAction.OpenSocket(DEFAULT_SERVER_URL)),
+            reconnectActions,
+        )
+        assertTrue((bubble.state as BubbleOverlayState.Recording).session is SessionState.Connecting)
+
         val failActions = bubble.onTransportFailure("VPN reset")
         assertTrue(failActions.contains(FloatingAction.StopMic))
         assertTrue(failActions.contains(FloatingAction.CloseSocket))
@@ -256,6 +264,7 @@ class FloatingBubbleSessionTest {
         bubble.onServerMessage(
             """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"Keep this text."}""",
         )
+        bubble.onTransportFailure("VPN dropped")
         bubble.onTransportFailure("VPN dropped")
         assertTrue((bubble.state as BubbleOverlayState.Recording).session is SessionState.Failed)
 
@@ -379,6 +388,7 @@ class FloatingBubbleSessionTest {
         bubble.onServerMessage(
             """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"First paragraph."}""",
         )
+        bubble.onTransportFailure("VPN drop")
         bubble.onTransportFailure("VPN drop")
         assertTrue((bubble.state as BubbleOverlayState.Recording).session is SessionState.Failed)
 
@@ -660,7 +670,8 @@ class FloatingBubbleSessionTest {
             """{"type":"conversation.item.input_audio_transcription.completed","item_id":"i1","transcript":"world."}""",
         )
 
-        // Simulate transport drop and retry — seam consumption & cursorContextAware must survive retry.
+        // Simulate transport drop and reconnect failure — seam consumption & cursorContextAware must survive retry.
+        bubble.onTransportFailure("network drop")
         bubble.onTransportFailure("network drop")
         assertTrue((bubble.state as BubbleOverlayState.Recording).session is SessionState.Failed)
         bubble.onStartTapped(settings)
@@ -687,6 +698,57 @@ class FloatingBubbleSessionTest {
         val matchPlan = planFieldInsertion(delivery, CursorContext(before = "Hello.", after = ""))
         assertEquals(6, matchPlan.deleteBeforeCount)
         assertEquals("Hello, world. More.", matchPlan.commitText)
+        bubble.checkInvariants()
+    }
+
+    @Test
+    fun midSessionTransportDropReconnectsTransparentlyWithoutDroppingSpeechOrPushToTalk() {
+        val bubble = FloatingBubbleSession()
+        bubble.onIdleVisibilityChanged(true)
+        bubble.onStartTapped(ServerSettings(), pushToTalk = true)
+        bubble.onSocketOpened()
+        bubble.onServerMessage("""{"type":"session.updated"}""")
+        bubble.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"Before blip."}""",
+        )
+
+        val dropActions = bubble.onTransportFailure("Could not reach server: Socket closed")
+        assertEquals(
+            listOf(FloatingAction.CloseSocket, FloatingAction.OpenSocket(DEFAULT_SERVER_URL)),
+            dropActions,
+        )
+        val reconnecting = bubble.state as BubbleOverlayState.Recording
+        assertTrue(reconnecting.session is SessionState.Connecting)
+        assertTrue("Push-to-talk hold must survive transparent reconnect", reconnecting.isPushToTalk)
+        assertEquals("Before blip.", reconnecting.previewText)
+
+        // Speech captured during reconnect buffers and flushes once the server re-acks.
+        val spoken = speechChunk(amplitude = 6000, samples = 320)
+        assertEquals(emptyList<FloatingAction>(), bubble.onAudioChunk(spoken, spoken.size, 20L))
+
+        val openActions = bubble.onSocketOpened()
+        assertEquals(
+            listOf(
+                FloatingAction.SendText(
+                    RealtimeWire.encodeSessionUpdate(
+                        DEFAULT_MODEL,
+                        CursorContext(before = "Before blip.", after = ""),
+                    ),
+                ),
+            ),
+            openActions,
+        )
+        val flushActions = bubble.onServerMessage("""{"type":"session.updated"}""")
+        assertEquals(listOf(FloatingAction.SendText(RealtimeWire.encodeAudioAppend(spoken))), flushActions)
+        assertTrue((bubble.state as BubbleOverlayState.Recording).session is SessionState.Listening)
+
+        bubble.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"After blip."}""",
+        )
+        val confirmActions = bubble.onConfirmTapped()
+        val delivered = confirmActions.filterIsInstance<FloatingAction.DeliverTranscript>().single()
+        assertEquals("Before blip. After blip.", delivered.text)
+        assertFalse(delivered.wasSalvagedFromFailure)
         bubble.checkInvariants()
     }
 }

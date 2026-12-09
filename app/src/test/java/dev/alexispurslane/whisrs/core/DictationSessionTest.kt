@@ -914,4 +914,107 @@ class DictationSessionTest {
         assertEquals(beforeState, session.state)
         session.checkInvariants()
     }
+
+    @Test
+    fun socketDropWhileListeningReconnectsOnceWithoutStoppingMicAndBuffersSpeech() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"First sentence."}""",
+            textBeforeCursor = "",
+        )
+
+        val reconnectCtx = CursorContext(before = "First sentence.", after = "")
+        val dropActions = session.onSocketFailure("Could not reach server: Socket closed", reconnectCtx)
+        assertEquals(
+            listOf(SessionAction.CloseSocket, SessionAction.OpenSocket(DEFAULT_SERVER_URL)),
+            dropActions,
+        )
+        assertEquals(SessionState.Connecting(DEFAULT_MODEL), session.state)
+        session.checkInvariants()
+
+        // Speech spoken while reconnecting stays buffered instead of getting dropped.
+        val spoken = speechChunk(amplitude = 6000, samples = 320)
+        assertEquals(emptyList<SessionAction>(), session.onAudioChunk(spoken, spoken.size, 20L))
+
+        val openActions = session.onSocketOpened()
+        assertEquals(
+            listOf(SessionAction.SendText(RealtimeWire.encodeSessionUpdate(DEFAULT_MODEL, reconnectCtx))),
+            openActions,
+        )
+
+        val flushActions = session.onServerMessage("""{"type":"session.updated","session":{"cursor_context_aware":true}}""", "First sentence.")
+        assertEquals(listOf(SessionAction.SendText(RealtimeWire.encodeAudioAppend(spoken))), flushActions)
+        val listening = session.state as SessionState.Listening
+        assertEquals(1, listening.clausesCommitted)
+        assertEquals("First sentence.", listening.lastClause)
+        assertTrue(listening.canUndoLastClause)
+        assertTrue(session.serverCursorContextAware)
+        session.checkInvariants()
+    }
+
+    @Test
+    fun secondImmediateSocketDropAfterReconnectFailsFastWithoutLooping() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+
+        // First mid-session drop triggers the 1-shot transparent reconnect.
+        val firstDrop = session.onSocketFailure("Could not reach server: Socket closed")
+        assertEquals(
+            listOf(SessionAction.CloseSocket, SessionAction.OpenSocket(DEFAULT_SERVER_URL)),
+            firstDrop,
+        )
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+
+        // Immediate second drop before any clause completes must fail fast rather than looping.
+        val secondDrop = session.onSocketFailure("Could not reach server: Socket closed")
+        assertEquals(listOf(SessionAction.StopMic, SessionAction.CloseSocket), secondDrop)
+        assertTrue(session.state is SessionState.Failed)
+        session.checkInvariants()
+    }
+
+    @Test
+    fun reconnectBudgetRefillsAfterHealthyClauseCompletes() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+
+        // First hiccup recovers and delivers a completed clause.
+        session.onSocketFailure("Could not reach server: Socket closed")
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"Recovered."}""",
+            textBeforeCursor = "",
+        )
+
+        // Later hiccup in the same healthy session can recover once more.
+        val laterDrop = session.onSocketFailure("Could not reach server: Socket closed")
+        assertEquals(
+            listOf(SessionAction.CloseSocket, SessionAction.OpenSocket(DEFAULT_SERVER_URL)),
+            laterDrop,
+        )
+        assertEquals(SessionState.Connecting(DEFAULT_MODEL), session.state)
+        session.checkInvariants()
+    }
+
+    @Test
+    fun cleartextFailureWhileListeningFailsFastWithoutReconnecting() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+
+        val actions = session.onSocketFailure("CLEARTEXT communication to 10.0.0.2 not permitted by network security policy")
+        assertEquals(listOf(SessionAction.StopMic, SessionAction.CloseSocket), actions)
+        val failed = session.state as SessionState.Failed
+        assertEquals(FailureKind.CleartextBlocked, failed.kind)
+        session.checkInvariants()
+    }
 }

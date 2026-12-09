@@ -89,14 +89,18 @@ sealed interface SessionAction {
  * 4. Undo and Redo are mutually exclusive (`!(hasUndoableClause && hasRedoableClause)`), and
  *    [SessionState.Listening] / [SessionState.Paused] flags stay strictly synced.
  * 5. `continuousSilenceMs >= 0` and `continuousSilenceMs == 0` while `hasHeardSpeech` is false.
+ * 6. `reconnectAttemptsRemaining in 0..maxMidSessionReconnects`, and is `0` while [state] is
+ *    [SessionState.Idle], [SessionState.Failed], or [SessionState.Paused].
  */
 class DictationSession(
     private val settings: ServerSettings,
     private val maxBufferedChunks: Int = 50,
     private var initialCursorContext: CursorContext = CursorContext.EMPTY,
+    private val maxMidSessionReconnects: Int = 1,
 ) {
     init {
         require(maxBufferedChunks > 0) { "maxBufferedChunks must be positive" }
+        require(maxMidSessionReconnects >= 0) { "maxMidSessionReconnects must be non-negative" }
     }
 
     /** Represents one reversible clause commit or retroactive replacement around the cursor. */
@@ -136,6 +140,8 @@ class DictationSession(
     private var continuousSilenceMs = 0L
     private var commitAfterConnect = false
     private var pauseAfterStopping = false
+    private var hasConnectedOnce = false
+    private var reconnectAttemptsRemaining = 0
 
     private val hasUndoableClause: Boolean
         get() = pendingUndo?.isNonEmpty == true
@@ -282,6 +288,8 @@ class DictationSession(
         earlyAudioQueue.clear()
         commitAfterConnect = false
         pauseAfterStopping = false
+        hasConnectedOnce = false
+        reconnectAttemptsRemaining = 0
         audioLevel = 0f
         state = SessionState.Failed(
             message = reason.ifBlank { "Microphone capture unavailable." },
@@ -295,8 +303,14 @@ class DictationSession(
         return actions
     }
 
-    /** Handles transport failure or unexpected socket close. Fails fast unless already stopping. */
-    fun onSocketFailure(reason: String): List<SessionAction> {
+    /**
+     * Handles transport failure or unexpected socket close.
+     *
+     * Initial connection failures and permanent errors (such as cleartext policy blocks) fail fast.
+     * Once a session is actively [SessionState.Listening], one transparent mid-session reconnect is
+     * attempted for transient offline drops while keeping the microphone open and buffering audio.
+     */
+    fun onSocketFailure(reason: String, reconnectCursorContext: CursorContext? = null): List<SessionAction> {
         return when (state) {
             is SessionState.Idle, is SessionState.Paused, is SessionState.Failed -> emptyList()
             is SessionState.Stopping -> {
@@ -305,6 +319,8 @@ class DictationSession(
                     earlyAudioQueue.clear()
                     commitAfterConnect = false
                     pauseAfterStopping = false
+                    hasConnectedOnce = false
+                    reconnectAttemptsRemaining = 0
                     audioLevel = 0f
                     state = SessionState.Failed(
                         message = message,
@@ -316,20 +332,43 @@ class DictationSession(
                     completeStopTransition()
                 }
             }
-            is SessionState.Connecting, is SessionState.Listening -> {
-                earlyAudioQueue.clear()
-                commitAfterConnect = false
-                pauseAfterStopping = false
-                audioLevel = 0f
+            is SessionState.Listening -> {
                 val (kind, message) = classifyTransportFailure(reason)
-                state = SessionState.Failed(
-                    message = message,
-                    model = activeSettings.model,
-                    kind = kind,
-                )
-                listOf(SessionAction.StopMic, SessionAction.CloseSocket)
+                if (reconnectAttemptsRemaining > 0 && kind == FailureKind.Offline) {
+                    reconnectAttemptsRemaining--
+                    activeItemId = null
+                    committedRawForItem = ""
+                    retroactiveAppliedForItem = false
+                    if (reconnectCursorContext != null) {
+                        initialCursorContext = reconnectCursorContext.clampedForWire()
+                    }
+                    serverCursorContextAware = false
+                    state = SessionState.Connecting(model = activeSettings.model)
+                    listOf(SessionAction.CloseSocket, SessionAction.OpenSocket(activeSettings.url))
+                } else {
+                    failTransport(kind, message)
+                }
+            }
+            is SessionState.Connecting -> {
+                val (kind, message) = classifyTransportFailure(reason)
+                failTransport(kind, message)
             }
         }
+    }
+
+    private fun failTransport(kind: FailureKind, message: String): List<SessionAction> {
+        earlyAudioQueue.clear()
+        commitAfterConnect = false
+        pauseAfterStopping = false
+        hasConnectedOnce = false
+        reconnectAttemptsRemaining = 0
+        audioLevel = 0f
+        state = SessionState.Failed(
+            message = message,
+            model = activeSettings.model,
+            kind = kind,
+        )
+        return listOf(SessionAction.StopMic, SessionAction.CloseSocket)
     }
 
     /**
@@ -516,6 +555,9 @@ class DictationSession(
         if (!hasHeardSpeech) {
             check(continuousSilenceMs == 0L) { "continuousSilenceMs must stay 0 before speech" }
         }
+        check(reconnectAttemptsRemaining in 0..maxMidSessionReconnects) {
+            "reconnectAttemptsRemaining out of bounds: $reconnectAttemptsRemaining"
+        }
         when (val current = state) {
             is SessionState.Listening -> {
                 check(current.clausesCommitted == clausesCommitted)
@@ -526,14 +568,26 @@ class DictationSession(
                 check(current.clausesCommitted == clausesCommitted)
                 check(current.canUndoLastClause == hasUndoableClause)
                 check(current.canRedoLastClause == hasRedoableClause)
+                check(reconnectAttemptsRemaining == 0) {
+                    "reconnectAttemptsRemaining must be 0 while Paused"
+                }
             }
             is SessionState.Stopping -> check(current.clausesCommitted == clausesCommitted)
-            is SessionState.Idle, is SessionState.Connecting, is SessionState.Failed -> Unit
+            is SessionState.Idle, is SessionState.Failed -> {
+                check(reconnectAttemptsRemaining == 0) {
+                    "reconnectAttemptsRemaining must be 0 in state $current"
+                }
+            }
+            is SessionState.Connecting -> Unit
         }
     }
 
     private fun handleSessionUpdated(cursorContextAware: Boolean): List<SessionAction> {
         if (state !is SessionState.Connecting && !commitAfterConnect) return emptyList()
+        if (!hasConnectedOnce) {
+            hasConnectedOnce = true
+            reconnectAttemptsRemaining = maxMidSessionReconnects
+        }
         serverCursorContextAware = cursorContextAware && !initialCursorContext.isEmpty
         val flushed = mutableListOf<SessionAction>()
         while (earlyAudioQueue.isNotEmpty()) {
@@ -614,6 +668,7 @@ class DictationSession(
 
         val normalized = event.transcript.trim()
         val actions = mutableListOf<SessionAction>()
+        val clausesBefore = clausesCommitted
 
         if (activeItemId == event.itemId) {
             if (!retroactiveAppliedForItem) {
@@ -660,6 +715,9 @@ class DictationSession(
         committedRawForItem = ""
         retroactiveAppliedForItem = false
         hasUnfinalizedSpeech = false
+        if (clausesCommitted > clausesBefore) {
+            reconnectAttemptsRemaining = maxMidSessionReconnects
+        }
 
         when (val current = state) {
             is SessionState.Listening -> {
@@ -764,6 +822,8 @@ class DictationSession(
         earlyAudioQueue.clear()
         commitAfterConnect = false
         pauseAfterStopping = false
+        hasConnectedOnce = false
+        reconnectAttemptsRemaining = 0
         audioLevel = 0f
         state = SessionState.Failed(
             message = message.ifBlank { "Server reported a transcription error." },
@@ -825,6 +885,8 @@ class DictationSession(
         earlyAudioQueue.clear()
         commitAfterConnect = false
         pauseAfterStopping = false
+        hasConnectedOnce = false
+        reconnectAttemptsRemaining = 0
         audioLevel = 0f
         hasHeardSpeech = false
         hasUnfinalizedSpeech = false
@@ -891,5 +953,7 @@ class DictationSession(
         continuousSilenceMs = 0L
         commitAfterConnect = false
         pauseAfterStopping = false
+        hasConnectedOnce = false
+        reconnectAttemptsRemaining = 0
     }
 }
