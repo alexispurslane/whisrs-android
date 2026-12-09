@@ -3,6 +3,7 @@ package dev.alexispurslane.whisrs.core
 import org.json.JSONObject
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
@@ -10,10 +11,29 @@ import java.util.Base64
 class RealtimeWireTest {
 
     @Test
-    fun encodesSessionUpdateWithModel() {
+    fun encodesSessionUpdateWithModelOnlyWhenNoCursorContext() {
         val json = JSONObject(RealtimeWire.encodeSessionUpdate("sov-transcribe-1"))
         assertEquals("session.update", json.getString("type"))
-        assertEquals("sov-transcribe-1", json.getJSONObject("session").getString("model"))
+        val session = json.getJSONObject("session")
+        assertEquals("sov-transcribe-1", session.getString("model"))
+        assertFalse(session.has("cursor_context"))
+    }
+
+    @Test
+    fun encodesSessionUpdateWithClampedCursorContext() {
+        val longBefore = "a".repeat(400) + "tail"
+        val longAfter = "head" + "b".repeat(400)
+        val json = JSONObject(
+            RealtimeWire.encodeSessionUpdate(
+                model = "lfm3-audio-tidy",
+                cursorContext = CursorContext(before = longBefore, after = longAfter),
+            )
+        )
+        val ctx = json.getJSONObject("session").getJSONObject("cursor_context")
+        assertEquals(CursorContext.MAX_WIRE_CONTEXT_CHARS, ctx.getString("before").length)
+        assertTrue(ctx.getString("before").endsWith("tail"))
+        assertEquals(CursorContext.MAX_WIRE_CONTEXT_CHARS, ctx.getString("after").length)
+        assertTrue(ctx.getString("after").startsWith("head"))
     }
 
     @Test
@@ -32,9 +52,19 @@ class RealtimeWireTest {
     }
 
     @Test
-    fun decodesSessionUpdatedEvent() {
-        val event = RealtimeWire.decodeServerEvent("""{"type":"session.updated"}""")
-        assertEquals(ServerEvent.SessionUpdated, event)
+    fun decodesSessionUpdatedEventAndCursorContextAwareFlag() {
+        assertEquals(
+            ServerEvent.SessionUpdated(cursorContextAware = false),
+            RealtimeWire.decodeServerEvent("""{"type":"session.updated"}"""),
+        )
+        assertEquals(
+            ServerEvent.SessionUpdated(cursorContextAware = true),
+            RealtimeWire.decodeServerEvent("""{"type":"session.updated","session":{"cursor_context_aware":true}}"""),
+        )
+        assertEquals(
+            ServerEvent.SessionUpdated(cursorContextAware = true),
+            RealtimeWire.decodeServerEvent("""{"type":"session.updated","cursor_context_aware":true}"""),
+        )
     }
 
     @Test
@@ -54,29 +84,31 @@ class RealtimeWireTest {
     }
 
     @Test
-    fun decodesTranscriptionDeltaAndCompletedWithRetroactiveFields() {
+    fun decodesTranscriptionDeltaAndCompletedWithBidirectionalRetroactiveFields() {
         val delta = RealtimeWire.decodeServerEvent(
-            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-2","delta":"although that helps","delete_suffix":"them.","replace_text":"them, although that helps"}"""
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"item-2","delta":"although that helps","delete_suffix":"them.","delete_prefix":"The","replace_text":"them, although that helps the"}"""
         )
         assertEquals(
             ServerEvent.TranscriptionDelta(
                 itemId = "item-2",
                 delta = "although that helps",
                 deleteSuffix = "them.",
-                replaceText = "them, although that helps",
+                deletePrefix = "The",
+                replaceText = "them, although that helps the",
             ),
             delta,
         )
 
         val completed = RealtimeWire.decodeServerEvent(
-            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"although that helps","delete_suffix":"them.","replace_text":"them, although that helps"}"""
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"although that helps","delete_suffix":"them.","delete_prefix":"The","replace_text":"them, although that helps the"}"""
         )
         assertEquals(
             ServerEvent.TranscriptionCompleted(
                 itemId = "item-2",
                 transcript = "although that helps",
                 deleteSuffix = "them.",
-                replaceText = "them, although that helps",
+                deletePrefix = "The",
+                replaceText = "them, although that helps the",
             ),
             completed,
         )

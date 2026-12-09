@@ -1,5 +1,13 @@
 package dev.alexispurslane.whisrs.core
 
+/** Directional movement for the text-editor cursor D-pad. */
+enum class CursorDirection {
+    LEFT,
+    RIGHT,
+    UP,
+    DOWN,
+}
+
 /**
  * Pure editing operations produced by [TextEditLogic] and executed against Android's `InputConnection`
  * and `ClipboardManager`.
@@ -10,12 +18,19 @@ sealed interface EditAction {
     data object SendBackspaceKey : EditAction
     data class CopyToClipboard(val text: String) : EditAction
     data object RequestPlatformCopy : EditAction
+    data class CutToClipboard(val text: String) : EditAction
+    data object RequestPlatformCut : EditAction
     data object RequestPlatformPaste : EditAction
+    data object RequestPlatformSelectAll : EditAction
+    data object RequestPlatformUndo : EditAction
+    data object RequestPlatformRedo : EditAction
+    data class MoveCursor(val direction: CursorDirection, val extendSelection: Boolean) : EditAction
     data object TriggerEditorAction : EditAction
 }
 
 /**
- * Pure text-editing rules for the voice keyboard's delete, copy, paste, punctuation, and enter keys.
+ * Pure text-editing rules for the voice keyboard's delete, cut, copy, paste, cursor navigation,
+ * selection, undo/redo, punctuation, and enter keys.
  */
 object TextEditLogic {
 
@@ -44,6 +59,17 @@ object TextEditLogic {
     }
 
     /**
+     * Cuts highlighted text directly to the system clipboard and deletes the selection, or falls
+     * back to the focused editor's platform cut command when selection cannot be read.
+     */
+    fun planCut(selectedText: CharSequence?): EditAction {
+        if (!selectedText.isNullOrEmpty()) {
+            return EditAction.CutToClipboard(selectedText.toString())
+        }
+        return EditAction.RequestPlatformCut
+    }
+
+    /**
      * Commits plain text from the clipboard (inserting at the caret or replacing any active
      * selection), or falls back to the editor's platform paste command when clipboard text is empty.
      */
@@ -53,6 +79,19 @@ object TextEditLogic {
         }
         return EditAction.RequestPlatformPaste
     }
+
+    /** Moves the cursor or extends the active selection in [direction]. */
+    fun planCursorMove(direction: CursorDirection, selectMode: Boolean): EditAction =
+        EditAction.MoveCursor(direction = direction, extendSelection = selectMode)
+
+    /** Selects all text in the focused editor. */
+    fun planSelectAll(): EditAction = EditAction.RequestPlatformSelectAll
+
+    /** Requests a platform-level undo when no dictated clause undo is pending. */
+    fun planPlatformUndo(): EditAction = EditAction.RequestPlatformUndo
+
+    /** Requests a platform-level redo in the focused editor. */
+    fun planRedo(): EditAction = EditAction.RequestPlatformRedo
 
     /**
      * Inserts [punctuation]. Replaces any active selection directly; when appending attaching

@@ -105,4 +105,31 @@ class TextEditLogicTest {
             TextEditLogic.planNewlineOrAction(isMultiline = false, hasExplicitAction = false),
         )
     }
+
+    @Test
+    fun cutPlacesSelectedTextOnClipboardOrFallsBackToPlatformCut() {
+        assertEquals(
+            EditAction.CutToClipboard("remove me"),
+            TextEditLogic.planCut(selectedText = "remove me"),
+        )
+        assertEquals(EditAction.RequestPlatformCut, TextEditLogic.planCut(selectedText = null))
+        assertEquals(EditAction.RequestPlatformCut, TextEditLogic.planCut(selectedText = ""))
+    }
+
+    @Test
+    fun plansCursorMovementSelectionSelectAllUndoAndRedo() {
+        for (dir in CursorDirection.values()) {
+            assertEquals(
+                EditAction.MoveCursor(dir, extendSelection = false),
+                TextEditLogic.planCursorMove(dir, selectMode = false),
+            )
+            assertEquals(
+                EditAction.MoveCursor(dir, extendSelection = true),
+                TextEditLogic.planCursorMove(dir, selectMode = true),
+            )
+        }
+        assertEquals(EditAction.RequestPlatformSelectAll, TextEditLogic.planSelectAll())
+        assertEquals(EditAction.RequestPlatformUndo, TextEditLogic.planPlatformUndo())
+        assertEquals(EditAction.RequestPlatformRedo, TextEditLogic.planRedo())
+    }
 }

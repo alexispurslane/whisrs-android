@@ -57,7 +57,7 @@ class DictationSessionTest {
         assertEquals(emptyList<SessionAction>(), session.onAudioChunk(c3, c3.size, 100))
 
         val openActions = session.onSocketOpened()
-        assertEquals(listOf(SessionAction.SendText(RealtimeWire.encodeSessionUpdate("sov-transcribe-1"))), openActions)
+        assertEquals(listOf(SessionAction.SendText(RealtimeWire.encodeSessionUpdate(DEFAULT_MODEL))), openActions)
 
         val flushActions = session.onServerMessage("""{"type":"session.updated"}""", "")
         assertTrue(session.state is SessionState.Listening)
@@ -161,6 +161,7 @@ class DictationSessionTest {
             listOf(
                 SessionAction.StopMic,
                 SessionAction.SendText(RealtimeWire.encodeCommit()),
+                SessionAction.ScheduleStopTimeout,
             ),
             stopActions,
         )
@@ -173,6 +174,7 @@ class DictationSessionTest {
         assertEquals(
             listOf(
                 SessionAction.CommitText("Last words."),
+                SessionAction.CancelStopTimeout,
                 SessionAction.CloseSocket,
                 SessionAction.ReturnToPreviousIme,
             ),
@@ -192,7 +194,11 @@ class DictationSessionTest {
         val timeoutActions = session.onStopTimeout()
         assertEquals(SessionState.Idle, session.state)
         assertEquals(
-            listOf(SessionAction.CloseSocket, SessionAction.ReturnToPreviousIme),
+            listOf(
+                SessionAction.CancelStopTimeout,
+                SessionAction.CloseSocket,
+                SessionAction.ReturnToPreviousIme,
+            ),
             timeoutActions,
         )
         session.checkInvariants()
@@ -203,9 +209,13 @@ class DictationSessionTest {
         val session = DictationSession(ServerSettings())
         session.start()
 
-        val actions = session.onSocketFailure("Failed to connect to Mac Studio")
+        val actions = session.onSocketFailure("")
         assertEquals(
-            SessionState.Failed("Failed to connect to Mac Studio", "sov-transcribe-1"),
+            SessionState.Failed(
+                message = "Connection to transcription server dropped.",
+                model = DEFAULT_MODEL,
+                kind = FailureKind.Offline,
+            ),
             session.state,
         )
         assertEquals(listOf(SessionAction.StopMic, SessionAction.CloseSocket), actions)
@@ -236,6 +246,7 @@ class DictationSessionTest {
         assertTrue(session.state is SessionState.Stopping)
         assertTrue(triggerActions.contains(SessionAction.StopMic))
         assertTrue(triggerActions.contains(SessionAction.SendText(RealtimeWire.encodeCommit())))
+        assertTrue(triggerActions.contains(SessionAction.ScheduleStopTimeout))
         session.checkInvariants()
     }
 
@@ -255,7 +266,11 @@ class DictationSessionTest {
         stoppingSession.onServerMessage("""{"type":"session.updated"}""", "")
         stoppingSession.onStopRequested()
         assertEquals(
-            listOf(SessionAction.CloseSocket, SessionAction.ReturnToPreviousIme),
+            listOf(
+                SessionAction.CancelStopTimeout,
+                SessionAction.CloseSocket,
+                SessionAction.ReturnToPreviousIme,
+            ),
             stoppingSession.onStopRequested(),
         )
         assertEquals(SessionState.Idle, stoppingSession.state)
@@ -274,7 +289,10 @@ class DictationSessionTest {
         session.start()
         val errActions = session.onServerMessage("""{"type":"error","error":{"message":"Model failed"}}""", "")
         assertEquals(listOf(SessionAction.StopMic, SessionAction.CloseSocket), errActions)
-        assertEquals(SessionState.Failed("Model failed", "sov-transcribe-1"), session.state)
+        assertEquals(
+            SessionState.Failed("Model failed", DEFAULT_MODEL, kind = FailureKind.ServerError),
+            session.state,
+        )
         assertEquals(emptyList<SessionAction>(), session.onSocketFailure("duplicate"))
 
         // Socket failure while already stopping returns cleanly without showing Failed.
@@ -283,7 +301,11 @@ class DictationSessionTest {
         session.onServerMessage("""{"type":"session.updated"}""", "")
         session.onStopRequested()
         assertEquals(
-            listOf(SessionAction.CloseSocket, SessionAction.ReturnToPreviousIme),
+            listOf(
+                SessionAction.CancelStopTimeout,
+                SessionAction.CloseSocket,
+                SessionAction.ReturnToPreviousIme,
+            ),
             session.onSocketFailure("EOF during stop"),
         )
         assertEquals(SessionState.Idle, session.state)
@@ -311,10 +333,32 @@ class DictationSessionTest {
         stoppingSession.onServerMessage("""{"type":"session.updated"}""", "")
         stoppingSession.onStopRequested()
         assertEquals(
-            listOf(SessionAction.CloseSocket, SessionAction.ReturnToPreviousIme),
+            listOf(
+                SessionAction.CancelStopTimeout,
+                SessionAction.CloseSocket,
+                SessionAction.ReturnToPreviousIme,
+            ),
             stoppingSession.onCancelAndReturn(),
         )
         assertEquals(SessionState.Idle, stoppingSession.state)
+    }
+
+    @Test
+    fun clearUndoInvalidatesPendingClauseUndo() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"Hello."}""",
+            textBeforeCursor = "",
+        )
+        assertTrue((session.state as SessionState.Listening).canUndoLastClause)
+
+        session.clearUndo()
+        assertFalse((session.state as SessionState.Listening).canUndoLastClause)
+        assertEquals(emptyList<SessionAction>(), session.onUndoLastClause())
+        session.checkInvariants()
     }
 
     @Test
@@ -365,9 +409,11 @@ class DictationSessionTest {
         )
         assertEquals(
             listOf(
-                SessionAction.ReplaceBeforeCursor(
-                    deleteCharCount = "them.".length,
+                SessionAction.ReplaceAroundCursor(
+                    deleteBeforeCount = "them.".length,
+                    deleteAfterCount = 0,
                     text = "them, although that doesn't include",
+                    fallbackText = "although that doesn't include",
                 )
             ),
             deltaActions,
@@ -388,8 +434,9 @@ class DictationSessionTest {
         val undoActions = session.onUndoLastClause()
         assertEquals(
             listOf(
-                SessionAction.ReplaceBeforeCursor(
-                    deleteCharCount = "them, although that doesn't include".length,
+                SessionAction.ReplaceAroundCursor(
+                    deleteBeforeCount = "them, although that doesn't include".length,
+                    deleteAfterCount = 0,
                     text = "them.",
                 )
             ),
@@ -435,7 +482,14 @@ class DictationSessionTest {
             textBeforeCursor = "too long. but",
         )
         assertEquals(
-            listOf(SessionAction.ReplaceBeforeCursor(deleteCharCount = 3, text = "But that's why")),
+            listOf(
+                SessionAction.ReplaceAroundCursor(
+                    deleteBeforeCount = 3,
+                    deleteAfterCount = 0,
+                    text = "But that's why",
+                    fallbackText = "But that's why",
+                )
+            ),
             completedOnly,
         )
 
@@ -445,8 +499,248 @@ class DictationSessionTest {
             textBeforeCursor = "too long. But that's why",
         )
         assertEquals(
-            listOf(SessionAction.ReplaceBeforeCursor(deleteCharCount = 3, text = "")),
+            listOf(
+                SessionAction.ReplaceAroundCursor(
+                    deleteBeforeCount = 3,
+                    deleteAfterCount = 0,
+                    text = "",
+                    fallbackText = "",
+                )
+            ),
             pureDelete,
+        )
+        session.checkInvariants()
+    }
+
+    @Test
+    fun sendsCursorContextAppliesBidirectionalEditAndUndoesBothSides() {
+        val ctx = CursorContext(before = "I went to the store.", after = "The cat sat.")
+        val session = DictationSession(ServerSettings(), initialCursorContext = ctx)
+        session.start()
+
+        val openActions = session.onSocketOpened()
+        assertEquals(
+            listOf(
+                SessionAction.SendText(
+                    RealtimeWire.encodeSessionUpdate(DEFAULT_MODEL, ctx),
+                )
+            ),
+            openActions,
+        )
+
+        session.onServerMessage("""{"type":"session.updated","session":{"cursor_context_aware":true}}""", ctx.before, ctx.after)
+        assertTrue(session.serverCursorContextAware)
+
+        // Bidirectional seam edit touching both before ("store.") and after ("The").
+        val editActions = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"yesterday","delete_suffix":"store.","delete_prefix":"The","replace_text":"store yesterday, the"}""",
+            textBeforeCursor = "I went to the store.",
+            textAfterCursor = "The cat sat.",
+        )
+        assertEquals(
+            listOf(
+                SessionAction.ReplaceAroundCursor(
+                    deleteBeforeCount = "store.".length,
+                    deleteAfterCount = "The".length,
+                    text = "store yesterday, the",
+                    fallbackText = "yesterday",
+                )
+            ),
+            editActions,
+        )
+
+        // Undo removes the inserted span and restores both original sides verbatim.
+        assertEquals(
+            listOf(
+                SessionAction.ReplaceAroundCursor(
+                    deleteBeforeCount = "store yesterday, the".length,
+                    deleteAfterCount = 0,
+                    text = "store.The",
+                )
+            ),
+            session.onUndoLastClause(),
+        )
+        session.checkInvariants()
+    }
+
+    @Test
+    fun adaptsLegacyRetroactiveSuffixWhenLayerOneModifiedRightSeam() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "I went to the ", "store.")
+
+        // Clause 1: legacy server emits "Big." -> Layer 1 commits "big " before "store."
+        val c1 = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"Big."}""",
+            textBeforeCursor = "I went to the ",
+            textAfterCursor = "store.",
+        )
+        assertEquals(listOf(SessionAction.CommitText("big ")), c1)
+
+        // Clause 2: legacy server sends delete_suffix="Big." (or "big.") -> matches adapted "big "
+        val c2 = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"clean","delete_suffix":"big.","replace_text":"big, clean."}""",
+            textBeforeCursor = "I went to the big ",
+            textAfterCursor = "store.",
+        )
+        assertEquals(
+            listOf(
+                SessionAction.ReplaceAroundCursor(
+                    deleteBeforeCount = "big ".length,
+                    deleteAfterCount = 0,
+                    text = "big, clean ",
+                    fallbackText = "clean",
+                )
+            ),
+            c2,
+        )
+        session.checkInvariants()
+    }
+
+    @Test
+    fun stopFinishesImmediatelyWhenNoSpeechArrivedAfterLastFinalizedClause() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"Already done."}""",
+            textBeforeCursor = "",
+        )
+
+        val stopActions = session.onStopRequested()
+        assertEquals(SessionState.Idle, session.state)
+        assertEquals(
+            listOf(
+                SessionAction.StopMic,
+                SessionAction.CloseSocket,
+                SessionAction.ReturnToPreviousIme,
+            ),
+            stopActions,
+        )
+        session.checkInvariants()
+    }
+
+    @Test
+    fun stopDuringConnectingFlushesEarlySpeechBeforeCommittingInsteadOfDroppingWords() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+
+        val spoken = speechChunk(amplitude = 6000, samples = 320)
+        assertEquals(emptyList<SessionAction>(), session.onAudioChunk(spoken, spoken.size, 20L))
+
+        val stopActions = session.onStopRequested()
+        assertTrue(session.state is SessionState.Stopping)
+        assertEquals(
+            listOf(SessionAction.StopMic, SessionAction.ScheduleStopTimeout),
+            stopActions,
+        )
+
+        val openActions = session.onSocketOpened()
+        assertEquals(
+            listOf(SessionAction.SendText(RealtimeWire.encodeSessionUpdate(DEFAULT_MODEL))),
+            openActions,
+        )
+
+        val flushActions = session.onServerMessage("""{"type":"session.updated"}""", "")
+        assertTrue(session.state is SessionState.Stopping)
+        assertEquals(
+            listOf(
+                SessionAction.SendText(RealtimeWire.encodeAudioAppend(spoken)),
+                SessionAction.SendText(RealtimeWire.encodeCommit()),
+            ),
+            flushActions,
+        )
+
+        val finalActions = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"Quick utterance."}""",
+            textBeforeCursor = "",
+        )
+        assertEquals(SessionState.Idle, session.state)
+        assertEquals(
+            listOf(
+                SessionAction.CommitText("Quick utterance."),
+                SessionAction.CancelStopTimeout,
+                SessionAction.CloseSocket,
+                SessionAction.ReturnToPreviousIme,
+            ),
+            finalActions,
+        )
+        session.checkInvariants()
+    }
+
+    @Test
+    fun pauseAndResumePreserveClauseHistoryAndSupportTrailingSpeechFlush() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-1","transcript":"First line."}""",
+            textBeforeCursor = "",
+        )
+
+        // With no unfinalized speech, pause settles immediately into Paused without returning IME.
+        val quickPause = session.onPauseRequested()
+        assertEquals(listOf(SessionAction.StopMic, SessionAction.CloseSocket), quickPause)
+        val paused = session.state as SessionState.Paused
+        assertEquals(1, paused.clausesCommitted)
+        assertEquals("First line.", paused.lastClause)
+        assertTrue(paused.canUndoLastClause)
+
+        // Undo & redo work while paused.
+        val undoActions = session.onUndoLastClause()
+        assertEquals(listOf(SessionAction.DeleteBeforeCursor("First line.".length)), undoActions)
+        assertTrue((session.state as SessionState.Paused).canRedoLastClause)
+        val redoActions = session.onRedoLastClause()
+        assertEquals(listOf(SessionAction.CommitText("First line.")), redoActions)
+        assertTrue((session.state as SessionState.Paused).canUndoLastClause)
+
+        // Resume reconnects with fresh cursor context while preserving clause count.
+        val resumeCtx = CursorContext(before = "First line.", after = "")
+        val resumeActions = session.onResumeRequested(resumeCtx)
+        assertTrue(session.state is SessionState.Connecting)
+        assertEquals(listOf(SessionAction.StartMic, SessionAction.OpenSocket(DEFAULT_SERVER_URL)), resumeActions)
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", resumeCtx.before)
+
+        // Speaking then pausing commits trailing audio and lands in Paused instead of Idle.
+        val spoken = speechChunk(amplitude = 6000, samples = 320)
+        session.onAudioChunk(spoken, spoken.size, 20L)
+        val pauseWithSpeech = session.onPauseRequested()
+        assertTrue(session.state is SessionState.Stopping)
+        assertTrue(pauseWithSpeech.contains(SessionAction.SendText(RealtimeWire.encodeCommit())))
+
+        val flushed = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"item-2","transcript":"Second line."}""",
+            textBeforeCursor = "First line.",
+        )
+        assertTrue(session.state is SessionState.Paused)
+        assertEquals(2, (session.state as SessionState.Paused).clausesCommitted)
+        assertFalse(flushed.contains(SessionAction.ReturnToPreviousIme))
+        session.checkInvariants()
+    }
+
+    @Test
+    fun classifiesTransportAndMicFailuresIntoTypedKinds() {
+        val (cleartextKind, cleartextMsg) = classifyTransportFailure("CLEARTEXT communication to 10.0.0.2 not permitted by network security policy")
+        assertEquals(FailureKind.CleartextBlocked, cleartextKind)
+        assertTrue(cleartextMsg.contains("wss://"))
+
+        val (dnsKind, _) = classifyTransportFailure("java.net.UnknownHostException: mac.local")
+        assertEquals(FailureKind.Offline, dnsKind)
+
+        val (micKind, _) = classifyTransportFailure("AudioRecord failed to initialize")
+        assertEquals(FailureKind.MicError, micKind)
+
+        val session = DictationSession(ServerSettings())
+        session.start()
+        val micFailActions = session.onMicFailure("Microphone in use")
+        assertEquals(listOf(SessionAction.StopMic, SessionAction.CloseSocket), micFailActions)
+        assertEquals(
+            SessionState.Failed("Microphone in use", DEFAULT_MODEL, FailureKind.MicError),
+            session.state,
         )
         session.checkInvariants()
     }
@@ -502,8 +796,8 @@ class DictationSessionTest {
                         is SessionAction.DeleteBeforeCursor -> {
                             cursorText = cursorText.dropLast(minOf(action.charCount, cursorText.length))
                         }
-                        is SessionAction.ReplaceBeforeCursor -> {
-                            cursorText = (cursorText.dropLast(minOf(action.deleteCharCount, cursorText.length)) + action.text).takeLast(64)
+                        is SessionAction.ReplaceAroundCursor -> {
+                            cursorText = (cursorText.dropLast(minOf(action.deleteBeforeCount, cursorText.length)) + action.text).takeLast(64)
                         }
                         else -> Unit
                     }
@@ -513,5 +807,111 @@ class DictationSessionTest {
         } catch (t: Throwable) {
             throw AssertionError("Chaotic soak failed with seed=$seed", t)
         }
+    }
+
+    @Test
+    fun undoRedoUndoRoundTripsRetroactiveReplacementAndPureDeletionExactly() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated","cursor_context_aware":true}""", "")
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"i1","delta":"Hello."}""",
+            "",
+        )
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"i1","transcript":"Hello."}""",
+            "Hello.",
+        )
+        // Retroactive edit replacing "Hello." with "Hello, world."
+        val retroActions = session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.delta","item_id":"i2","delta":"world.","delete_suffix":"Hello.","replace_text":"Hello, world."}""",
+            "Hello.",
+        )
+        assertEquals(
+            listOf(SessionAction.ReplaceAroundCursor(6, 0, "Hello, world.", fallbackText = "world.")),
+            retroActions,
+        )
+        session.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"i2","transcript":"world."}""",
+            "Hello, world.",
+        )
+
+        // Undo restores "Hello." by replacing "Hello, world."
+        val undo1 = session.onUndoLastClause()
+        assertEquals(listOf(SessionAction.ReplaceAroundCursor(13, 0, "Hello.")), undo1)
+        assertFalse((session.state as SessionState.Listening).canUndoLastClause)
+        assertTrue((session.state as SessionState.Listening).canRedoLastClause)
+        session.checkInvariants()
+
+        // Redo re-applies "Hello, world." by replacing "Hello."
+        val redo1 = session.onRedoLastClause()
+        assertEquals(listOf(SessionAction.ReplaceAroundCursor(6, 0, "Hello, world.")), redo1)
+        assertTrue((session.state as SessionState.Listening).canUndoLastClause)
+        assertFalse((session.state as SessionState.Listening).canRedoLastClause)
+        session.checkInvariants()
+
+        // Second Undo restores "Hello." identically (lossless round-trip!)
+        val undo2 = session.onUndoLastClause()
+        assertEquals(listOf(SessionAction.ReplaceAroundCursor(13, 0, "Hello.")), undo2)
+        session.checkInvariants()
+    }
+
+    @Test
+    fun stopDuringPauseFlushPromotesToReturnAndPauseDuringConnectingFlushesEarlySpeech() {
+        // Case 1: Stop requested while flushing for pause promotes to ReturnToPreviousIme.
+        val s1 = DictationSession(ServerSettings())
+        s1.start()
+        s1.onSocketOpened()
+        s1.onServerMessage("""{"type":"session.updated"}""", "")
+        s1.onAudioChunk(speechChunk(), 3200, 100L)
+        s1.onPauseRequested()
+        assertTrue(s1.state is SessionState.Stopping)
+
+        // User taps Stop while pause flush is still awaiting server finalization.
+        val promoted = s1.onStopRequested()
+        assertTrue(promoted.isEmpty())
+        assertTrue(s1.state is SessionState.Stopping)
+
+        val finishActions = s1.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"f1","transcript":"Done."}""",
+            "",
+        )
+        assertTrue(finishActions.any { it is SessionAction.ReturnToPreviousIme })
+        assertEquals(SessionState.Idle, s1.state)
+        s1.checkInvariants()
+
+        // Case 2: Pause requested while Connecting with buffered early speech flushes on connect.
+        val s2 = DictationSession(ServerSettings())
+        s2.start()
+        s2.onAudioChunk(speechChunk(), 3200, 100L)
+        val pauseActions = s2.onPauseRequested()
+        assertTrue(pauseActions.contains(SessionAction.StopMic))
+        assertTrue(s2.state is SessionState.Stopping)
+        s2.onSocketOpened()
+        val afterUpdated = s2.onServerMessage("""{"type":"session.updated"}""", "")
+        assertTrue(afterUpdated.any { it is SessionAction.SendText && it.json.contains("input_audio_buffer.commit") })
+        val settled = s2.onServerMessage(
+            """{"type":"conversation.item.input_audio_transcription.completed","item_id":"e1","transcript":"Early."}""",
+            "",
+        )
+        assertTrue(settled.contains(SessionAction.CommitText("Early.")))
+        assertTrue(s2.state is SessionState.Paused)
+        s2.checkInvariants()
+    }
+
+    @Test
+    fun audioChunksUpdateSessionAudioLevelWithoutMutatingSessionState() {
+        val session = DictationSession(ServerSettings())
+        session.start()
+        session.onSocketOpened()
+        session.onServerMessage("""{"type":"session.updated"}""", "")
+        val beforeState = session.state
+        assertEquals(0f, session.audioLevel, 0.0001f)
+
+        session.onAudioChunk(speechChunk(amplitude = 10_000), 3200, 100L)
+        assertTrue(session.audioLevel > 0.1f)
+        assertEquals(beforeState, session.state)
+        session.checkInvariants()
     }
 }
