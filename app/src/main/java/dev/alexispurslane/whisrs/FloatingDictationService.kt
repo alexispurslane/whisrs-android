@@ -74,6 +74,7 @@ import dev.alexispurslane.whisrs.core.PushToTalkGesture
 import dev.alexispurslane.whisrs.core.SessionState
 import dev.alexispurslane.whisrs.core.SnoozeDuration
 import dev.alexispurslane.whisrs.core.TextCommitFormatter
+import dev.alexispurslane.whisrs.core.planAccessibilityNodeSeamEdit
 import dev.alexispurslane.whisrs.core.planFieldInsertion
 import dev.alexispurslane.whisrs.core.resolvePushToTalkGesture
 import dev.alexispurslane.whisrs.core.resolveSnoozeSlotIndex
@@ -867,23 +868,48 @@ class FloatingDictationService :
             if (plan.deleteBeforeCount > 0 || plan.deleteAfterCount > 0) {
                 val rawStart = node.textSelectionStart
                 val rawEnd = node.textSelectionEnd
-                if (rawStart in 0..existingText.length && rawEnd in 0..existingText.length) {
-                    val selStart = minOf(rawStart, rawEnd)
-                    val selEnd = maxOf(rawStart, rawEnd)
-                    val cutStart = (selStart - plan.deleteBeforeCount).coerceAtLeast(0)
-                    val cutEnd = (selEnd + plan.deleteAfterCount).coerceAtMost(existingText.length)
-                    val spliced = existingText.substring(0, cutStart) + plan.commitText + existingText.substring(cutEnd)
+                val seamEdit = planAccessibilityNodeSeamEdit(existingText, rawStart, rawEnd, plan)
+                if (seamEdit != null) {
                     val args = Bundle().apply {
-                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, spliced)
+                        putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            seamEdit.splicedText,
+                        )
                     }
                     if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-                        val newCaret = (cutStart + plan.commitText.length).coerceIn(0, spliced.length)
                         val selArgs = Bundle().apply {
-                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, newCaret)
-                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, newCaret)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, seamEdit.newCaret)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, seamEdit.newCaret)
                         }
                         node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
                         return DeliveryOutcome.CommittedToField
+                    }
+                    // WebViews and Compose fields often reject ACTION_SET_TEXT while supporting
+                    // ACTION_SET_SELECTION + ACTION_PASTE over the exact seam range.
+                    if (seamEdit.pasteText.isNotEmpty()) {
+                        val rangeArgs = Bundle().apply {
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, seamEdit.cutStart)
+                            putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, seamEdit.cutEnd)
+                        }
+                        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, rangeArgs)) {
+                            val clipResult = copyToClipboard(seamEdit.pasteText)
+                            if (clipResult is DeliveryOutcome.CopiedToClipboard &&
+                                node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                            ) {
+                                return DeliveryOutcome.CommittedToField
+                            }
+                            val restoreArgs = Bundle().apply {
+                                putInt(
+                                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT,
+                                    minOf(rawStart, rawEnd),
+                                )
+                                putInt(
+                                    AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,
+                                    maxOf(rawStart, rawEnd),
+                                )
+                            }
+                            node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, restoreArgs)
+                        }
                     }
                 }
                 val fallbackFormatted = TextCommitFormatter.formatClauseForCommit(

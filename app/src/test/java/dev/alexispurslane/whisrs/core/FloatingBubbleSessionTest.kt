@@ -751,4 +751,57 @@ class FloatingBubbleSessionTest {
         assertFalse(delivered.wasSalvagedFromFailure)
         bubble.checkInvariants()
     }
+
+    @Test
+    fun planAccessibilityNodeSeamEditComputesExactSelectionAndSplicedBounds() {
+        val existing = "I went to the store. The cat sat."
+        // Cursor right after "store. " (index 21)
+        val plan = PlannedFieldInsertion(
+            deleteBeforeCount = 7, // "store. "
+            deleteAfterCount = 3,  // "The"
+            commitText = "store yesterday, the",
+        )
+        val seam = planAccessibilityNodeSeamEdit(existing, 21, 21, plan)
+        assertEquals(
+            AccessibilitySeamEdit(
+                cutStart = 14,
+                cutEnd = 24,
+                splicedText = "I went to the store yesterday, the cat sat.",
+                newCaret = 34,
+                pasteText = "store yesterday, the",
+            ),
+            seam,
+        )
+
+        // Handles reversed selection bounds and clamps safely to text boundaries.
+        val clamped = planAccessibilityNodeSeamEdit(
+            existingText = "Hi.",
+            rawSelectionStart = 3,
+            rawSelectionEnd = 2,
+            plan = PlannedFieldInsertion(deleteBeforeCount = 10, deleteAfterCount = 10, commitText = "Hello"),
+        )
+        assertEquals(
+            AccessibilitySeamEdit(
+                cutStart = 0,
+                cutEnd = 3,
+                splicedText = "Hello",
+                newCaret = 5,
+                pasteText = "Hello",
+            ),
+            clamped,
+        )
+
+        // Returns null when selection is unavailable or out of bounds or plan has no seam deletion.
+        assertEquals(null, planAccessibilityNodeSeamEdit(existing, -1, -1, plan))
+        assertEquals(null, planAccessibilityNodeSeamEdit(existing, 0, existing.length + 1, plan))
+        assertEquals(
+            null,
+            planAccessibilityNodeSeamEdit(
+                existing,
+                5,
+                5,
+                PlannedFieldInsertion(deleteBeforeCount = 0, deleteAfterCount = 0, commitText = "plain"),
+            ),
+        )
+    }
 }

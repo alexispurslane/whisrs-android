@@ -168,6 +168,47 @@ data class PlannedFieldInsertion(
         get() = deleteBeforeCount == 0 && deleteAfterCount == 0 && commitText.isEmpty()
 }
 
+/** Exact splice and selection bounds for applying a seam edit through an AccessibilityNodeInfo. */
+data class AccessibilitySeamEdit(
+    val cutStart: Int,
+    val cutEnd: Int,
+    val splicedText: String,
+    val newCaret: Int,
+    val pasteText: String,
+)
+
+/**
+ * Computes exact selection bounds and spliced text for applying a retroactive [PlannedFieldInsertion]
+ * on an accessibility node whose current text is [existingText] with selection
+ * `[rawSelectionStart, rawSelectionEnd]`.
+ *
+ * Returns `null` when [plan] has no seam deletion or the node's selection bounds are unavailable.
+ */
+fun planAccessibilityNodeSeamEdit(
+    existingText: String,
+    rawSelectionStart: Int,
+    rawSelectionEnd: Int,
+    plan: PlannedFieldInsertion,
+): AccessibilitySeamEdit? {
+    if (plan.deleteBeforeCount <= 0 && plan.deleteAfterCount <= 0) return null
+    if (rawSelectionStart !in 0..existingText.length || rawSelectionEnd !in 0..existingText.length) {
+        return null
+    }
+    val selStart = minOf(rawSelectionStart, rawSelectionEnd)
+    val selEnd = maxOf(rawSelectionStart, rawSelectionEnd)
+    val cutStart = (selStart - plan.deleteBeforeCount).coerceAtLeast(0)
+    val cutEnd = (selEnd + plan.deleteAfterCount).coerceAtMost(existingText.length)
+    val spliced = existingText.substring(0, cutStart) + plan.commitText + existingText.substring(cutEnd)
+    val newCaret = (cutStart + plan.commitText.length).coerceIn(0, spliced.length)
+    return AccessibilitySeamEdit(
+        cutStart = cutStart,
+        cutEnd = cutEnd,
+        splicedText = spliced,
+        newCaret = newCaret,
+        pasteText = plan.commitText,
+    )
+}
+
 /**
  * Reconciles a buffered [FloatingAction.DeliverTranscript] against the live destination
  * [liveContext] right at confirm time.
