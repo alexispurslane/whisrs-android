@@ -74,6 +74,7 @@ import dev.alexispurslane.whisrs.core.PushToTalkGesture
 import dev.alexispurslane.whisrs.core.SessionState
 import dev.alexispurslane.whisrs.core.SnoozeDuration
 import dev.alexispurslane.whisrs.core.TextCommitFormatter
+import dev.alexispurslane.whisrs.core.keyboardHeightPx
 import dev.alexispurslane.whisrs.core.planAccessibilityNodeSeamEdit
 import dev.alexispurslane.whisrs.core.planFieldInsertion
 import dev.alexispurslane.whisrs.core.resolvePushToTalkGesture
@@ -140,7 +141,7 @@ class FloatingDictationService :
     private var dragStartY = 0
     private var lastMeasuredWidthPx = 0
     private var lastMeasuredHeightPx = 0
-    private var lastImeTopPx: Int? = null
+    private var keyboardHeight = 0
 
     private var springRunning = false
     private var lastSpringFrameNanos = 0L
@@ -413,7 +414,7 @@ class FloatingDictationService :
 
     private fun captureFocusSnapshot(): EditorFocusSnapshot {
         var softKeyboardVisible = false
-        var imeTop: Int? = null
+        val imeBounds = Rect()
         var activeAppPkg: String? = null
 
         val activeWindows = try {
@@ -430,7 +431,10 @@ class FloatingDictationService :
                         win.getBoundsInScreen(rect)
                         if (!rect.isEmpty) {
                             softKeyboardVisible = true
-                            imeTop = if (imeTop == null) rect.top else minOf(imeTop, rect.top)
+                            // Key popups can be windows of their own; the keyboard is the largest.
+                            if (rect.width() * rect.height() > imeBounds.width() * imeBounds.height()) {
+                                imeBounds.set(rect)
+                            }
                         }
                     }
                     AccessibilityWindowInfo.TYPE_APPLICATION -> {
@@ -452,7 +456,7 @@ class FloatingDictationService :
                 recycleLegacyWindow(win)
             }
         }
-        lastImeTopPx = imeTop
+        keyboardHeight = measureKeyboardHeight(imeTopPx = imeBounds.top.takeUnless { imeBounds.isEmpty })
 
         val focusedNode = try {
             findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
@@ -487,6 +491,20 @@ class FloatingDictationService :
             isSnoozed = DictationCoordinator.isBubbleSnoozed(),
         )
     }
+
+    /** [imeTopPx] is the top of the keyboard's accessibility window, or `null` if there is none. */
+    private fun measureKeyboardHeight(imeTopPx: Int?): Int = keyboardHeightPx(
+        imeInsetPx = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            windowManager.currentWindowMetrics.windowInsets.getInsets(WindowInsets.Type.ime()).bottom
+        } else {
+            null
+        },
+        imeTopPx = imeTopPx,
+        previousPx = keyboardHeight,
+        screenHeightPx = screenSizePx().second,
+        topSafePx = safeVerticalInsetsPx().first,
+        bottomSafePx = safeVerticalInsetsPx().second,
+    )
 
     private fun isPasswordInputType(inputType: Int): Boolean {
         val typeClass = inputType and InputType.TYPE_MASK_CLASS
@@ -1481,7 +1499,7 @@ class FloatingDictationService :
             DockedEdge.LEFT -> bounds.minX.toInt()
             DockedEdge.RIGHT -> bounds.maxX.toInt()
         }
-        val imeTop = lastImeTopPx
+        val imeTop = if (keyboardHeight > 0) bounds.screenHeightPx - keyboardHeight else null
         // Park 68 dp above the soft keyboard by default so the bubble stays cleanly clear of
         // messaging app Send/voice buttons (Signal, WhatsApp, Telegram, Messages, Slack).
         val aboveImeY = if (imeTop != null && imeTop > bounds.minY.toInt()) {
@@ -1538,7 +1556,7 @@ class FloatingDictationService :
             return maxOf(insets.top, dpToPx(MIN_SAFE_INSET_DP)) to
                 maxOf(insets.bottom, dpToPx(MIN_SAFE_INSET_DP))
         }
-        return dpToPx(TOP_SAFE_CLEARANCE_DP) to dpToPx(BOTTOM_SAFE_CLEARANCE_DP)
+        return maxOf(cutoutInsetsBeforeR().top, dpToPx(TOP_SAFE_CLEARANCE_DP)) to dpToPx(BOTTOM_SAFE_CLEARANCE_DP)
     }
 
     private fun safeHorizontalInsetsPx(): Pair<Int, Int> {
@@ -1548,7 +1566,15 @@ class FloatingDictationService :
             )
             return insets.left to insets.right
         }
-        return 0 to 0
+        val cutout = cutoutInsetsBeforeR()
+        return cutout.left to cutout.right
+    }
+
+    /** Space taken by the display cutout, in pixels per side, on releases without window metrics. */
+    @Suppress("DEPRECATION")
+    private fun cutoutInsetsBeforeR(): Rect {
+        val cutout = windowManager.defaultDisplay.cutout ?: return Rect()
+        return Rect(cutout.safeInsetLeft, cutout.safeInsetTop, cutout.safeInsetRight, cutout.safeInsetBottom)
     }
 
     private fun recommendedNoticeTimeoutMs(isError: Boolean, hasUndo: Boolean): Long {
@@ -1621,8 +1647,10 @@ class FloatingDictationService :
             val bounds = windowManager.currentWindowMetrics.bounds
             bounds.width() to bounds.height()
         } else {
+            // These leave out the cutout, but the overlay's window reaches behind it.
             val dm = resources.displayMetrics
-            dm.widthPixels to dm.heightPixels
+            val cutout = cutoutInsetsBeforeR()
+            dm.widthPixels + cutout.left + cutout.right to dm.heightPixels + cutout.top + cutout.bottom
         }
     }
 
