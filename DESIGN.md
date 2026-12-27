@@ -230,6 +230,7 @@ Hybrid depth model: completely flat tonal layering inside anchored screens (Voic
 
 ### Shadow Vocabulary
 - **Overlay Rest** (`shadowElevation = 4.dp`, `tonalElevation = 2.dp`, 1 dp `outline` border at 55% alpha): Resting floating idle bubble, active recording pill, live tail preview chip, cancel/confirm buttons, and notice pill.
+- **Overlay Collapse** (`220 ms`, `FastOutSlowInEasing`): Going idle, the outgoing pill or notice shrinks into the center of the bubble, which is already drawn at full size in the docked corner. The window keeps the outgoing size until the shrink ends and is then resized once. Instant under Reduce Motion.
 - **Overlay Drag** (`shadowElevation = 10.dp`, `scale = 1.06×` on idle bubble / `1.02×` on wide recording bar from `TransformOrigin.Center`): Active finger drag feedback while repositioning the overlay across the screen or guiding it onto the bottom snooze targets.
 
 ### Named Rules
@@ -284,7 +285,7 @@ Two-tab Material 3 `NavigationBar` companion (`History` default once setup compl
 
 ### Don't:
 - **Don't** ship `40 dp` or `44 dp` touch targets on icon buttons or floating pill actions without a 48 dp minimum hit target.
-- **Don't** wrap lifted `WindowManager` overlay states in `AnimatedContent` fade/scale morphs or animate `WRAP_CONTENT` window dimensions frame-by-frame—offscreen alpha layers clip elevation shadows into sharp squares; swap overlay states directly instead.
+- **Don't** wrap lifted `WindowManager` overlay states in `AnimatedContent` fade/scale morphs or animate `WRAP_CONTENT` window dimensions frame-by-frame—offscreen alpha layers clip elevation shadows into sharp squares. Swap overlay states directly, or animate scale only, inside a window that keeps its size (see **Overlay Collapse**).
 - **Don't** subscribe an AccessibilityService globally to `typeWindowContentChanged`—keep event types scoped to window state, focus, selection, and text changes.
 - **Don't** add drop shadows to anchored IME keys or Settings cards.
 - **Don't** introduce iOS-style controls, third-party cloud marketing copy, or nested tab hierarchies beyond the two-tab Material 3 `NavigationBar` (`History` and `Settings`).

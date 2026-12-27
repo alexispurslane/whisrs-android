@@ -984,6 +984,7 @@ class FloatingDictationService :
 
         val host = DraggableOverlayHost(
             context = this,
+            liveArea = { liveOverlayArea() },
             canDrag = { bubbleSession.state !is BubbleOverlayState.Notice },
             canHoldToTalk = { bubbleSession.state is BubbleOverlayState.Ready },
             onHoldStart = {
@@ -1294,6 +1295,19 @@ class FloatingDictationService :
         return overlayBounds(host.width, host.height)
     }
 
+    /**
+     * The part of the window that takes touches, shadows included. That is all of it, except while a
+     * pill is shrinking into the bubble: then only the bubble in its corner is really there.
+     */
+    private fun liveOverlayArea(): Rect {
+        val window = measuredBounds()
+        if (bubbleSession.state !is BubbleOverlayState.Ready) return Rect(0, 0, window.viewWidthPx, window.viewHeightPx)
+        val idle = idleBubbleBounds()
+        val left = if (overlayWindow.edge == DockedEdge.LEFT) 0 else window.viewWidthPx - idle.viewWidthPx
+        val top = window.viewHeightPx - idle.viewHeightPx
+        return Rect(left, top, left + idle.viewWidthPx, top + idle.viewHeightPx)
+    }
+
     private fun overlayBounds(viewWidthPx: Int, viewHeightPx: Int): OverlayBounds {
         val (screenW, screenH) = screenSizePx()
         val (topSafe, bottomSafe) = safeVerticalInsetsPx()
@@ -1459,6 +1473,8 @@ class FloatingDictationService :
     @SuppressLint("ViewConstructor")
     private class DraggableOverlayHost(
         context: Context,
+        /** The part of the window that takes touches, shadow margins included. */
+        private val liveArea: () -> Rect,
         private val canDrag: () -> Boolean,
         private val canHoldToTalk: () -> Boolean,
         private val onHoldStart: () -> Unit,
@@ -1474,7 +1490,7 @@ class FloatingDictationService :
             /** No finger down, or one that only the content cares about. */
             None,
 
-            /** A finger is still down, but what it was doing is over; nothing may react to it. */
+            /** A finger is down on something that is not there anymore; nothing may react to it. */
             Ignored,
 
             /** Following the finger, but it could still turn out to be a tap or a hold. */
@@ -1545,6 +1561,11 @@ class FloatingDictationService :
         private fun begin(ev: MotionEvent) {
             // The previous touch should have ended long ago, but nothing may stay held if it did not.
             if (touch != Touch.None) finish(canceled = true)
+            val live = liveArea()
+            if (!live.contains(ev.x.toInt(), ev.y.toInt())) {
+                touch = Touch.Ignored
+                return
+            }
             if (!canDrag()) return
 
             touch = Touch.Pressed
@@ -1554,7 +1575,7 @@ class FloatingDictationService :
             velocityTracker = VelocityTracker.obtain()
             trackVelocity(ev, 0)
             onGrab()
-            if (canHoldToTalk() && isOnContent(ev)) {
+            if (canHoldToTalk() && isOnContent(ev, live)) {
                 holdHandler.postDelayed(holdRunnable, HOLD_TO_TALK_MS)
             }
         }
@@ -1620,12 +1641,12 @@ class FloatingDictationService :
             }
         }
 
-        private fun isOnContent(ev: MotionEvent): Boolean {
+        private fun isOnContent(ev: MotionEvent, live: Rect): Boolean {
             val density = resources.displayMetrics.density
-            return ev.x >= OverlayMetrics.SHADOW_HORIZONTAL_DP * density &&
-                ev.x <= width - OverlayMetrics.SHADOW_HORIZONTAL_DP * density &&
-                ev.y >= OverlayMetrics.SHADOW_TOP_DP * density &&
-                ev.y <= height - OverlayMetrics.SHADOW_BOTTOM_DP * density
+            return ev.x >= live.left + OverlayMetrics.SHADOW_HORIZONTAL_DP * density &&
+                ev.x <= live.right - OverlayMetrics.SHADOW_HORIZONTAL_DP * density &&
+                ev.y >= live.top + OverlayMetrics.SHADOW_TOP_DP * density &&
+                ev.y <= live.bottom - OverlayMetrics.SHADOW_BOTTOM_DP * density
         }
 
         /** Velocity has to be measured on screen, because the window moves along with the finger. */

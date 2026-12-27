@@ -58,6 +58,7 @@
     "motion": [
       { "name": "overlay-drag-scale", "value": "spring(dampingRatio=NoBouncy, stiffness=Medium)", "purpose": "Crisp non-overshooting lift under the finger while dragging." },
       { "name": "overlay-release-spring", "value": "OverlaySpringPhysics(stiffness=380, dampingRatio=0.80)", "purpose": "Carries finger flick momentum into a crisp damped settle on release (snaps immediately when Remove Animations is on)." },
+      { "name": "overlay-collapse", "value": "tween(220ms, FastOutSlowInEasing)", "purpose": "Shrinks the outgoing pill or notice into the idle bubble at the docked corner; the window is resized once, afterwards (instant when Remove Animations is on)." },
       { "name": "idle-opacity-fade", "value": "tween(180ms)", "purpose": "Smooth fade between resting idle opacity (0.35..1.0, default 0.72) and full opacity on drag or active capture." },
       { "name": "state-wait-indicator", "value": "CircularProgressIndicator (static 3 dots when Reduce Motion is on)", "purpose": "Calm finishing indicator respecting reactive system animation scale." }
     ],
@@ -161,7 +162,7 @@
     ],
     "donts": [
       "Don't ship 40 dp or 44 dp touch targets on icon buttons or floating pill actions without a 48 dp minimum hit target.",
-      "Don't wrap lifted WindowManager overlay states in AnimatedContent fade/scale morphs or animate WRAP_CONTENT window dimensions frame-by-frame—swap overlay states directly instead.",
+      "Don't wrap lifted WindowManager overlay states in AnimatedContent fade/scale morphs or animate WRAP_CONTENT window dimensions frame-by-frame—swap overlay states directly, or animate scale only inside a window that keeps its size.",
       "Don't subscribe an AccessibilityService globally to typeWindowContentChanged.",
       "Don't add drop shadows to anchored IME keys or Settings cards.",
       "Don't introduce iOS-style controls, third-party cloud marketing copy, or nested tab hierarchies beyond the two-tab Material 3 NavigationBar (History and Settings)."
