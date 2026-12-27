@@ -976,6 +976,7 @@ private fun ActiveRecordingBar(
         }
     }
 
+    // The pill in the middle gives way first, so a long message never squeezes a button.
     // Mirror button order on the left edge so Confirm stays anchored under the user's thumb
     // rather than placing destructive Cancel directly over the bubble tap point.
     Row(
@@ -991,6 +992,7 @@ private fun ActiveRecordingBar(
                 audioLevelProvider = audioLevelProvider,
                 onPauseOrResume = onPauseOrResume,
                 onRetry = onRetry,
+                modifier = Modifier.weight(1f, fill = false),
             )
             cancelButton()
         } else {
@@ -1002,6 +1004,7 @@ private fun ActiveRecordingBar(
                 audioLevelProvider = audioLevelProvider,
                 onPauseOrResume = onPauseOrResume,
                 onRetry = onRetry,
+                modifier = Modifier.weight(1f, fill = false),
             )
             confirmButton()
         }
@@ -1016,6 +1019,7 @@ private fun CenterStatusPill(
     audioLevelProvider: () -> Float,
     onPauseOrResume: () -> Unit,
     onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val session = recording.session
     val isFailed = session is SessionState.Failed
@@ -1052,7 +1056,7 @@ private fun CenterStatusPill(
         else -> null
     }
 
-    val liveModifier = Modifier
+    val liveModifier = modifier
         .widthIn(min = 128.dp, max = maxPillWidth)
         .semantics {
             if (pillActionDescription != null) {
