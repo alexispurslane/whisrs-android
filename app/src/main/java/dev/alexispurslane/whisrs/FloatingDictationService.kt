@@ -1040,7 +1040,8 @@ class FloatingDictationService :
             onMoveBy = { dx, dy ->
                 overlayWindow.update {
                     dragBy(dx, dy)
-                    if (isDraggingOverlay && bubbleSession.state is BubbleOverlayState.Ready) hoverSnoozeSlot(this)
+                    // Only while the bar shows: nobody can mean to drop the bubble on nothing.
+                    if (snoozeZoneView?.visibility == View.VISIBLE) hoverSnoozeSlot(this)
                 }
             },
             onLetGo = {
@@ -1067,7 +1068,7 @@ class FloatingDictationService :
                 }
 
                 val speed = hypot(velocityX.toDouble(), velocityY.toDouble())
-                if (wasIdle && chosenSlot != null && speed < SNOOZE_MAX_FLICK_SPEED_PX_PER_SEC) {
+                if (wasIdle && chosenSlot != null && speed < dpToPx(SNOOZE_MAX_FLICK_DP_PER_SEC)) {
                     val duration = appearancePrefs.snoozeSlots.getOrNull(chosenSlot)
                     handleSnoozeBubble(duration)
                     return@DraggableOverlayHost
@@ -1719,7 +1720,7 @@ class FloatingDictationService :
         const val PTT_LOCK_THRESHOLD_DP = 56
         const val PTT_CANCEL_THRESHOLD_DP = 64
         const val SNOOZE_BAND_HEIGHT_DP = 132
-        const val SNOOZE_MAX_FLICK_SPEED_PX_PER_SEC = 1400.0
+        const val SNOOZE_MAX_FLICK_DP_PER_SEC = 530
         const val ABOVE_IME_GAP_DP = 68
         const val MIN_SAFE_INSET_DP = 12
         const val TOP_SAFE_CLEARANCE_DP = 44
