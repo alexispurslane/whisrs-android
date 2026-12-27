@@ -578,7 +578,8 @@ class FloatingDictationService :
     }
 
     private fun handleToggleEdgeFromA11y() {
-        overlayWindow.update { saveHome(position.copy(edge = appearancePrefs.dockedEdge.opposite)) }
+        settingsStore.saveBubbleEdge(appearancePrefs.dockedEdge.opposite)
+        appearancePrefs = settingsStore.loadBubbleAppearance()
         dockIdleBubble()
     }
 
