@@ -4,6 +4,7 @@ import android.Manifest
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.InputMethod
+import android.annotation.SuppressLint
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -23,11 +24,11 @@ import android.os.Handler
 import android.os.Looper
 import android.text.InputType
 import android.util.Log
-import android.view.Choreographer
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
+import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -69,16 +70,19 @@ import dev.alexispurslane.whisrs.core.FloatingAction
 import dev.alexispurslane.whisrs.core.FloatingBubbleSession
 import dev.alexispurslane.whisrs.core.HistoryStatus
 import dev.alexispurslane.whisrs.core.OverlayBounds
-import dev.alexispurslane.whisrs.core.OverlaySpringPhysics
+import dev.alexispurslane.whisrs.core.OverlayMotion
+import dev.alexispurslane.whisrs.core.OverlayPosition
 import dev.alexispurslane.whisrs.core.PushToTalkGesture
 import dev.alexispurslane.whisrs.core.SessionState
 import dev.alexispurslane.whisrs.core.SnoozeDuration
 import dev.alexispurslane.whisrs.core.TextCommitFormatter
+import dev.alexispurslane.whisrs.core.idleDockPosition
 import dev.alexispurslane.whisrs.core.keyboardHeightPx
 import dev.alexispurslane.whisrs.core.planAccessibilityNodeSeamEdit
 import dev.alexispurslane.whisrs.core.planFieldInsertion
 import dev.alexispurslane.whisrs.core.resolvePushToTalkGesture
 import dev.alexispurslane.whisrs.core.resolveSnoozeSlotIndex
+import dev.alexispurslane.whisrs.core.yFractionOf
 import kotlin.math.hypot
 
 /**
@@ -112,7 +116,7 @@ class FloatingDictationService :
     private lateinit var recorder: PcmAudioRecorder
 
     private val bubbleSession = FloatingBubbleSession()
-    private val spring = OverlaySpringPhysics()
+    private lateinit var overlayWindow: OverlayWindow
 
     @Volatile
     private var audioGeneration = 0L
@@ -124,70 +128,19 @@ class FloatingDictationService :
     private var isDraggingOverlay by mutableStateOf(false)
     private var hoveredSnoozeSlotIndex by mutableStateOf<Int?>(null)
     private var pushToTalkGesture by mutableStateOf(PushToTalkGesture.Send)
-    private var dockedEdge by mutableStateOf(DockedEdge.RIGHT)
     private var appearancePrefs by mutableStateOf(BubbleAppearancePrefs())
     private var activeModelForHistory: String = ""
-    private var pillManuallyRepositioned = false
-    private var overlayScreenLeftPx = 0
-    private var overlayScreenTopPx = 0
 
     private var serviceConnected = false
     private var isForeground = false
 
     private var overlayHost: DraggableOverlayHost? = null
-    private var overlayParams: WindowManager.LayoutParams? = null
     private var snoozeZoneView: ComposeView? = null
-    private var dragStartX = 0
-    private var dragStartY = 0
-    private var lastMeasuredWidthPx = 0
-    private var lastMeasuredHeightPx = 0
     private var keyboardHeight = 0
-
-    private var springRunning = false
-    private var lastSpringFrameNanos = 0L
 
     private var imeInputEditable = false
     private var imeInputPassword = false
     private var imeInputPackage: String? = null
-
-    private val springFrameCallback = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            if (!springRunning) return
-            val host = overlayHost
-            val params = overlayParams
-            if (host == null || params == null) {
-                stopSpringAnimation()
-                return
-            }
-
-            val dtSeconds = if (lastSpringFrameNanos == 0L) {
-                1f / 60f
-            } else {
-                ((frameTimeNanos - lastSpringFrameNanos) / 1_000_000_000f).coerceAtLeast(0f)
-            }
-            lastSpringFrameNanos = frameTimeNanos
-
-            val stillMoving = spring.step(dtSeconds)
-            val (nextX, nextY) = spring.roundedPosition()
-            if (!stillMoving) {
-                springRunning = false
-                lastSpringFrameNanos = 0L
-            }
-            val bounds = currentOverlayBounds()
-            if (applyWindowCoordinates(params, nextX, nextY, bounds)) {
-                try {
-                    windowManager.updateViewLayout(host, params)
-                } catch (_: Exception) {
-                    stopSpringAnimation()
-                    return
-                }
-            }
-
-            if (stillMoving) {
-                Choreographer.getInstance().postFrameCallback(this)
-            }
-        }
-    }
 
     private val refreshFocusRunnable = Runnable {
         refreshFocusAndPosition()
@@ -235,7 +188,7 @@ class FloatingDictationService :
         mainHandler.post {
             if (!serviceConnected) return@post
             appearancePrefs = settingsStore.loadBubbleAppearance()
-            dockedEdge = appearancePrefs.dockedEdge
+            dockIdleBubble()
         }
     }
 
@@ -245,10 +198,10 @@ class FloatingDictationService :
         lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_CREATE)
 
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        overlayWindow = OverlayWindow(windowManager, reduceMotion = { isReduceMotionEnabled(this) })
         settingsStore = SettingsStore(this)
         historyStore = HistoryStore(this)
         appearancePrefs = settingsStore.loadBubbleAppearance()
-        dockedEdge = appearancePrefs.dockedEdge
         settingsStore.syncSnoozeToCoordinator()
         wsClient = RealtimeWebSocketClient()
         recorder = PcmAudioRecorder(
@@ -316,7 +269,6 @@ class FloatingDictationService :
         super.onServiceConnected()
         serviceConnected = true
         appearancePrefs = settingsStore.loadBubbleAppearance()
-        dockedEdge = appearancePrefs.dockedEdge
         settingsStore.syncSnoozeToCoordinator()
         serviceInfo?.let { info ->
             var updatedFlags = info.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
@@ -353,7 +305,20 @@ class FloatingDictationService :
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         if (!serviceConnected) return
-        clampCurrentOverlayToScreen()
+        val newBounds = measuredBounds()
+        var screenResized = false
+        overlayWindow.update {
+            screenResized = newBounds.screenWidthPx != bounds.screenWidthPx ||
+                newBounds.screenHeightPx != bounds.screenHeightPx
+            boundsChanged(newBounds)
+        }
+        if (screenResized) {
+            // The saved height and the keyboard are different on this screen, so go home from
+            // scratch. A finger that was dragging is no longer over what it grabbed.
+            overlayHost?.cancelDrag()
+            keyboardHeight = measureKeyboardHeight(imeTopPx = null)
+            overlayWindow.update { place(homePosition()) }
+        }
         scheduleFocusRefresh()
     }
 
@@ -382,7 +347,6 @@ class FloatingDictationService :
         SettingsStore.removeListener(settingsListener)
         DictationCoordinator.release(DictationSurface.FloatingBubble)
         mainHandler.removeCallbacksAndMessages(null)
-        stopSpringAnimation()
         detachSnoozeDropZone()
         dispatchActions(bubbleSession.onTeardown())
         detachOverlay()
@@ -407,9 +371,7 @@ class FloatingDictationService :
         val snapshot = captureFocusSnapshot()
         dispatchActions(bubbleSession.onIdleVisibilityChanged(snapshot.shouldShowIdleBubble))
         syncOverlay()
-        if (bubbleSession.state is BubbleOverlayState.Ready && !isDraggingOverlay && overlayHost != null) {
-            animateIdleOverlayToDockedPosition()
-        }
+        dockIdleBubble()
     }
 
     private fun captureFocusSnapshot(): EditorFocusSnapshot {
@@ -610,13 +572,8 @@ class FloatingDictationService :
     }
 
     private fun handleToggleEdgeFromA11y() {
-        val nextEdge = if (dockedEdge == DockedEdge.RIGHT) DockedEdge.LEFT else DockedEdge.RIGHT
-        dockedEdge = nextEdge
-        val bounds = currentOverlayBounds()
-        val yFraction = computeYFraction(overlayParams?.y?.toFloat() ?: bounds.minY, bounds)
-        settingsStore.saveBubblePlacement(nextEdge, isLandscape(), yFraction)
-        appearancePrefs = settingsStore.loadBubbleAppearance()
-        animateIdleOverlayToDockedPosition()
+        overlayWindow.update { saveHome(position.copy(edge = appearancePrefs.dockedEdge.opposite)) }
+        dockIdleBubble()
     }
 
     private fun handleSnoozeBubble(duration: SnoozeDuration? = null) {
@@ -1001,26 +958,17 @@ class FloatingDictationService :
         uiState = next
 
         if (next is BubbleOverlayState.Hidden) {
-            stopSpringAnimation()
             isDraggingOverlay = false
-            hoveredSnoozeSlotIndex = null
             pushToTalkGesture = PushToTalkGesture.Send
-            pillManuallyRepositioned = false
-            mainHandler.removeCallbacks(attachSnoozeDropZoneRunnable)
-            detachSnoozeDropZone()
             detachOverlay()
             return
-        }
-
-        if (next is BubbleOverlayState.Ready) {
-            pillManuallyRepositioned = false
         }
 
         if (!serviceConnected) return
         if (overlayHost == null) {
             attachOverlay()
-        } else if (!wasReady && next is BubbleOverlayState.Ready && !isDraggingOverlay) {
-            animateIdleOverlayToDockedPosition()
+        } else if (!wasReady) {
+            dockIdleBubble()
         }
     }
 
@@ -1034,21 +982,8 @@ class FloatingDictationService :
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_RESUME)
         }
 
-        val params = createOverlayParams()
-        spring.snapTo(overlayScreenLeftPx.toFloat(), overlayScreenTopPx.toFloat())
-        lastMeasuredWidthPx = 0
-        lastMeasuredHeightPx = 0
-
-        val interactiveInsets = Rect(
-            dpToPx(OverlayMetrics.SHADOW_HORIZONTAL_DP),
-            dpToPx(OverlayMetrics.SHADOW_TOP_DP),
-            dpToPx(OverlayMetrics.SHADOW_HORIZONTAL_DP),
-            dpToPx(OverlayMetrics.SHADOW_BOTTOM_DP),
-        )
-
         val host = DraggableOverlayHost(
             context = this,
-            interactiveInsetsPx = interactiveInsets,
             canDrag = { bubbleSession.state !is BubbleOverlayState.Notice },
             canHoldToTalk = { bubbleSession.state is BubbleOverlayState.Ready },
             onHoldStart = {
@@ -1064,7 +999,7 @@ class FloatingDictationService :
                     val nextGesture = resolvePushToTalkGesture(
                         dxPx = dx,
                         dyPx = dy,
-                        dockedEdge = dockedEdge,
+                        dockedEdge = overlayWindow.edge,
                         lockThresholdPx = dpToPx(PTT_LOCK_THRESHOLD_DP).toFloat(),
                         cancelThresholdPx = dpToPx(PTT_CANCEL_THRESHOLD_DP).toFloat(),
                     )
@@ -1094,67 +1029,33 @@ class FloatingDictationService :
                     }
                 }
             },
+            onGrab = { overlayWindow.update { hold() } },
+            onMoveBy = { dx, dy ->
+                overlayWindow.update {
+                    dragBy(dx, dy)
+                    if (isDraggingOverlay && bubbleSession.state is BubbleOverlayState.Ready) hoverSnoozeSlot(this)
+                }
+            },
+            onLetGo = {
+                overlayWindow.update { letGo() }
+                settleOverlay()
+            },
             onDragStart = {
-                stopSpringAnimation()
                 isDraggingOverlay = true
-                hoveredSnoozeSlotIndex = null
-                dragStartX = overlayScreenLeftPx
-                dragStartY = overlayScreenTopPx
-                // Defer snooze drop-zone ComposeView attachment off frame 1 so dragging begins
-                // instantaneously under the user's finger without a composition hitch.
                 mainHandler.removeCallbacks(attachSnoozeDropZoneRunnable)
                 if (bubbleSession.state is BubbleOverlayState.Ready) {
                     mainHandler.postDelayed(attachSnoozeDropZoneRunnable, SNOOZE_ZONE_SHOW_DELAY_MS)
                 }
             },
-            onDragBy = { dx, dy ->
-                val bounds = currentOverlayBounds()
-                val nextLeft = (dragStartX + dx).coerceIn(
-                    bounds.leftSafePx,
-                    (bounds.screenWidthPx - bounds.viewWidthPx - bounds.rightSafePx).coerceAtLeast(bounds.leftSafePx),
-                )
-                val nextTop = (dragStartY + dy).coerceIn(bounds.minY.toInt(), bounds.maxY.toInt())
-                applyWindowCoordinates(params, nextLeft, nextTop, bounds)
-                spring.snapTo(nextLeft.toFloat(), nextTop.toFloat())
-
-                if (bubbleSession.state is BubbleOverlayState.Ready) {
-                    val nextSlot = resolveSnoozeSlotIndex(
-                        centerX = nextLeft + bounds.viewWidthPx / 2f,
-                        centerY = nextTop + bounds.viewHeightPx / 2f,
-                        screenWidthPx = bounds.screenWidthPx,
-                        screenHeightPx = bounds.screenHeightPx,
-                        bottomSafePx = bounds.bottomSafePx,
-                        bandHeightPx = dpToPx(SNOOZE_BAND_HEIGHT_DP).toFloat(),
-                        horizontalInsetPx = dpToPx(12).toFloat(),
-                        slotCount = appearancePrefs.snoozeSlots.size,
-                    )
-                    if (nextSlot != hoveredSnoozeSlotIndex && nextSlot != null) {
-                        overlayHost?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                    }
-                    hoveredSnoozeSlotIndex = nextSlot
-                }
-
-                overlayHost?.let { view ->
-                    try {
-                        windowManager.updateViewLayout(view, params)
-                    } catch (_: Exception) {
-                    }
-                }
-            },
             onDragEnd = { velocityX, velocityY, canceled ->
                 val wasIdle = bubbleSession.state is BubbleOverlayState.Ready
                 val chosenSlot = hoveredSnoozeSlotIndex
+                overlayWindow.update { letGo() }
                 isDraggingOverlay = false
-                hoveredSnoozeSlotIndex = null
-                mainHandler.removeCallbacks(attachSnoozeDropZoneRunnable)
                 detachSnoozeDropZone()
 
                 if (canceled) {
-                    if (wasIdle) {
-                        animateIdleOverlayToDockedPosition()
-                    } else {
-                        clampCurrentOverlayToScreen()
-                    }
+                    settleOverlay()
                     return@DraggableOverlayHost
                 }
 
@@ -1165,32 +1066,14 @@ class FloatingDictationService :
                     return@DraggableOverlayHost
                 }
 
-                val bounds = currentOverlayBounds()
-                val target = OverlaySpringPhysics.planReleaseTarget(
-                    currentX = overlayScreenLeftPx.toFloat(),
-                    currentY = overlayScreenTopPx.toFloat(),
-                    velocityX = velocityX,
-                    velocityY = velocityY,
-                    bounds = bounds,
-                    snapToHorizontalEdge = wasIdle,
-                )
-                if (wasIdle) {
-                    dockedEdge = target.edge
-                    pillManuallyRepositioned = false
-                    val yFraction = computeYFraction(target.y, bounds)
-                    settingsStore.saveBubblePlacement(target.edge, isLandscape(), yFraction)
-                    appearancePrefs = settingsStore.loadBubbleAppearance()
-                } else {
-                    pillManuallyRepositioned = true
+                // Wherever the overlay is dropped becomes its home. The pill stays put until it
+                // collapses, and then the bubble docks against the edge nearest to that spot.
+                overlayWindow.update {
+                    val dropped = position.releasedWith(velocityX, velocityY, bounds, snapToEdge = wasIdle)
+                    saveHome(dropped)
+                    if (!wasIdle) glideTo(dropped, velocityX = velocityX, velocityY = velocityY)
                 }
-                startSpringAnimation(
-                    fromX = overlayScreenLeftPx.toFloat(),
-                    fromY = overlayScreenTopPx.toFloat(),
-                    toX = target.x,
-                    toY = target.y,
-                    velocityX = velocityX,
-                    velocityY = velocityY,
-                )
+                if (wasIdle) dockIdleBubble(velocityX, velocityY)
             },
         ).apply {
             clipChildren = false
@@ -1211,7 +1094,7 @@ class FloatingDictationService :
                 WhisrsTheme {
                     FloatingBubbleUi(
                         state = uiState,
-                        dockedEdge = dockedEdge,
+                        dockedEdge = overlayWindow.edge,
                         isDragging = isDraggingOverlay,
                         pushToTalkGesture = pushToTalkGesture,
                         idleOpacity = appearancePrefs.idleOpacity,
@@ -1232,69 +1115,18 @@ class FloatingDictationService :
             }
         }
         host.addView(composeView)
-        host.addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+        host.addOnLayoutChangeListener { view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             if (overlayHost !== view) return@addOnLayoutChangeListener
+            // Moving the window lays it out again too, on every frame of a drag. Only size matters here.
+            val resized = right - left != oldRight - oldLeft || bottom - top != oldBottom - oldTop
+            if (!resized || view.width == 0 || view.height == 0) return@addOnLayoutChangeListener
             updateSystemGestureExclusion(view)
-            val newWidth = view.width
-            val newHeight = view.height
-            if (newWidth <= 0 || newHeight <= 0) return@addOnLayoutChangeListener
-
-            val prevWidth = lastMeasuredWidthPx
-            val prevHeight = lastMeasuredHeightPx
-            lastMeasuredWidthPx = newWidth
-            lastMeasuredHeightPx = newHeight
-            if (isDraggingOverlay) return@addOnLayoutChangeListener
-            val currentParams = overlayParams ?: return@addOnLayoutChangeListener
-            val bounds = currentOverlayBounds(viewWidthOverride = newWidth, viewHeightOverride = newHeight)
-
-            var nextX = overlayScreenLeftPx
-            if (!springRunning && (prevWidth == 0 || !pillManuallyRepositioned)) {
-                nextX = when (dockedEdge) {
-                    DockedEdge.LEFT -> bounds.minX.toInt()
-                    DockedEdge.RIGHT -> bounds.maxX.toInt()
-                }
-            } else if (newWidth != prevWidth && dockedEdge == DockedEdge.RIGHT) {
-                nextX -= (newWidth - prevWidth)
-            }
-            nextX = nextX.coerceIn(bounds.minX.toInt(), bounds.maxX.toInt())
-
-            // Anchor the bottom edge across height changes (such as the Lock hint or live tail
-            // preview chip appearing above the pill) so the active pill never jumps away from the
-            // user's thumb.
-            var nextY = overlayScreenTopPx
-            if (prevHeight > 0 && newHeight != prevHeight) {
-                nextY -= (newHeight - prevHeight)
-            }
-            nextY = nextY.coerceIn(bounds.minY.toInt(), bounds.maxY.toInt())
-
-            val deltaX = nextX - overlayScreenLeftPx
-            val deltaY = nextY - overlayScreenTopPx
-            val layoutChanged = applyWindowCoordinates(currentParams, nextX, nextY, bounds)
-            if (deltaX != 0 || deltaY != 0) {
-                if (springRunning) {
-                    spring.shiftOrigin(deltaX.toFloat(), deltaY.toFloat())
-                    val retargetX = when {
-                        bubbleSession.state is BubbleOverlayState.Ready && dockedEdge == DockedEdge.RIGHT -> bounds.maxX
-                        bubbleSession.state is BubbleOverlayState.Ready -> bounds.minX
-                        else -> spring.targetX.coerceIn(bounds.minX, bounds.maxX)
-                    }
-                    spring.retarget(retargetX, spring.targetY.coerceIn(bounds.minY, bounds.maxY))
-                } else {
-                    spring.snapTo(nextX.toFloat(), nextY.toFloat())
-                }
-            }
-            if (layoutChanged) {
-                try {
-                    windowManager.updateViewLayout(view, currentParams)
-                } catch (_: Exception) {
-                }
-            }
+            overlayWindow.update { boundsChanged(measuredBounds()) }
         }
 
         try {
-            windowManager.addView(host, params)
+            overlayWindow.attach(host, createOverlayParams(), homePosition(), idleBubbleBounds())
             overlayHost = host
-            overlayParams = params
         } catch (e: Exception) {
             Log.e(TAG, "Failed to attach floating dictation overlay", e)
             if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
@@ -1352,6 +1184,7 @@ class FloatingDictationService :
 
     private fun detachSnoozeDropZone() {
         mainHandler.removeCallbacks(attachSnoozeDropZoneRunnable)
+        hoveredSnoozeSlotIndex = null
         val view = snoozeZoneView ?: return
         snoozeZoneView = null
         try {
@@ -1360,7 +1193,7 @@ class FloatingDictationService :
         }
     }
 
-    private fun updateSystemGestureExclusion(view: android.view.View) {
+    private fun updateSystemGestureExclusion(view: View) {
         if (view.width <= 0 || view.height <= 0) return
         // Exclude the overlay bounds from system edge Back gestures so dragging inward from the
         // screen bezel responds on frame 1 instead of fighting the Back gesture recognizer.
@@ -1368,17 +1201,10 @@ class FloatingDictationService :
     }
 
     private fun detachOverlay() {
-        stopSpringAnimation()
         detachSnoozeDropZone()
-        val host = overlayHost ?: return
+        if (overlayHost == null) return
         overlayHost = null
-        overlayParams = null
-        lastMeasuredWidthPx = 0
-        lastMeasuredHeightPx = 0
-        try {
-            windowManager.removeViewImmediate(host)
-        } catch (_: Exception) {
-        }
+        overlayWindow.detach()
         if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
             lifecycleRegistry.handleLifecycleEvent(Lifecycle.Event.ON_PAUSE)
         }
@@ -1387,40 +1213,8 @@ class FloatingDictationService :
         }
     }
 
-    private fun shouldAnchorEndGravity(): Boolean =
-        dockedEdge == DockedEdge.RIGHT && !pillManuallyRepositioned && !isDraggingOverlay && !springRunning
-
-    /**
-     * Converts physical screen-left coordinates `(screenLeftPx, screenTopPx)` to `WindowManager`
-     * layout params, using physical `Gravity.RIGHT` whenever anchored to the right edge so
-     * `WRAP_CONTENT` expansions grow purely leftward on Frame 0 without any horizontal jump.
-     */
-    private fun applyWindowCoordinates(
-        params: WindowManager.LayoutParams,
-        screenLeftPx: Int,
-        screenTopPx: Int,
-        bounds: OverlayBounds,
-    ): Boolean {
-        overlayScreenLeftPx = screenLeftPx
-        overlayScreenTopPx = screenTopPx
-        val rightGravity = shouldAnchorEndGravity()
-        val desiredGravity = if (rightGravity) (Gravity.TOP or Gravity.RIGHT) else (Gravity.TOP or Gravity.LEFT)
-        val desiredX = if (rightGravity) {
-            (bounds.screenWidthPx - bounds.viewWidthPx - screenLeftPx).coerceAtLeast(bounds.rightSafePx)
-        } else {
-            screenLeftPx
-        }
-        val changed = params.gravity != desiredGravity || params.x != desiredX || params.y != screenTopPx
-        params.gravity = desiredGravity
-        params.x = desiredX
-        params.y = screenTopPx
-        return changed
-    }
-
-    private fun createOverlayParams(): WindowManager.LayoutParams {
-        val bounds = currentOverlayBounds()
-        val (defaultX, defaultY) = idleDockedCoordinates()
-        return WindowManager.LayoutParams(
+    private fun createOverlayParams(): WindowManager.LayoutParams =
+        WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
@@ -1433,114 +1227,82 @@ class FloatingDictationService :
                 fitInsetsTypes = 0
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             }
-            applyWindowCoordinates(this, defaultX, defaultY, bounds)
+        }
+
+    /** Springs the idle bubble home. Does nothing while recording, held, or hidden. */
+    private fun dockIdleBubble(velocityX: Float = 0f, velocityY: Float = 0f) {
+        if (bubbleSession.state !is BubbleOverlayState.Ready || overlayHost == null || overlayWindow.isHeld) return
+        // Only the bubble has to fit at home, even if the pill it replaces does not.
+        overlayWindow.update { glideTo(homePosition(), idleBubbleBounds(), velocityX, velocityY) }
+    }
+
+    /** Returns the overlay to where it belongs after a touch that did not reposition it. */
+    private fun settleOverlay() {
+        if (bubbleSession.state is BubbleOverlayState.Ready) {
+            dockIdleBubble()
+        } else {
+            overlayWindow.update { returnToRest() }
         }
     }
 
-    private fun animateIdleOverlayToDockedPosition() {
-        val params = overlayParams ?: return
-        if (overlayHost == null) return
-        val (targetX, targetY) = idleDockedCoordinates()
-        if (overlayScreenLeftPx == targetX && overlayScreenTopPx == targetY && !springRunning) {
-            val bounds = currentOverlayBounds()
-            if (applyWindowCoordinates(params, targetX, targetY, bounds)) {
-                overlayHost?.let { host ->
-                    try {
-                        windowManager.updateViewLayout(host, params)
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-            return
-        }
-        startSpringAnimation(
-            fromX = overlayScreenLeftPx.toFloat(),
-            fromY = overlayScreenTopPx.toFloat(),
-            toX = targetX.toFloat(),
-            toY = targetY.toFloat(),
+    private fun hoverSnoozeSlot(motion: OverlayMotion) {
+        val bounds = motion.bounds
+        val nextSlot = resolveSnoozeSlotIndex(
+            centerX = motion.position.centerX(bounds),
+            centerY = motion.position.centerY(bounds),
+            screenWidthPx = bounds.screenWidthPx,
+            screenHeightPx = bounds.screenHeightPx,
+            bottomSafePx = bounds.bottomSafePx,
+            bandHeightPx = dpToPx(SNOOZE_BAND_HEIGHT_DP).toFloat(),
+            horizontalInsetPx = dpToPx(12).toFloat(),
+            slotCount = appearancePrefs.snoozeSlots.size,
         )
-    }
-
-    private fun clampCurrentOverlayToScreen() {
-        val host = overlayHost ?: return
-        val params = overlayParams ?: return
-        stopSpringAnimation()
-        val bounds = currentOverlayBounds()
-        val clampedX = if (!pillManuallyRepositioned && !isDraggingOverlay) {
-            if (dockedEdge == DockedEdge.RIGHT) bounds.maxX.toInt() else bounds.minX.toInt()
-        } else {
-            overlayScreenLeftPx.coerceIn(bounds.minX.toInt(), bounds.maxX.toInt())
+        if (nextSlot != hoveredSnoozeSlotIndex && nextSlot != null) {
+            overlayHost?.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
         }
-        val clampedY = if (bubbleSession.state is BubbleOverlayState.Ready && !isDraggingOverlay) {
-            idleDockedCoordinates().second
-        } else {
-            overlayScreenTopPx.coerceIn(bounds.minY.toInt(), bounds.maxY.toInt())
-        }
-        spring.snapTo(clampedX.toFloat(), clampedY.toFloat())
-        if (applyWindowCoordinates(params, clampedX, clampedY, bounds)) {
-            try {
-                windowManager.updateViewLayout(host, params)
-            } catch (_: Exception) {
-            }
-        }
+        hoveredSnoozeSlotIndex = nextSlot
     }
 
     private fun isLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
 
-    private fun computeYFraction(yPx: Float, bounds: OverlayBounds): Float {
-        val span = (bounds.maxY - bounds.minY).coerceAtLeast(1f)
-        return ((yPx - bounds.minY) / span).coerceIn(0f, 1f)
+    private fun saveHome(position: OverlayPosition) {
+        settingsStore.saveBubblePlacement(position.edge, isLandscape(), yFractionOf(position, idleBubbleBounds()))
+        appearancePrefs = settingsStore.loadBubbleAppearance()
     }
 
-    private fun idleDockedCoordinates(): Pair<Int, Int> {
-        val bounds = currentOverlayBounds()
-        val x = when (dockedEdge) {
-            DockedEdge.LEFT -> bounds.minX.toInt()
-            DockedEdge.RIGHT -> bounds.maxX.toInt()
-        }
-        val imeTop = if (keyboardHeight > 0) bounds.screenHeightPx - keyboardHeight else null
-        // Park 68 dp above the soft keyboard by default so the bubble stays cleanly clear of
-        // messaging app Send/voice buttons (Signal, WhatsApp, Telegram, Messages, Slack).
-        val aboveImeY = if (imeTop != null && imeTop > bounds.minY.toInt()) {
-            imeTop - bounds.viewHeightPx - dpToPx(ABOVE_IME_GAP_DP)
-        } else {
-            bounds.screenHeightPx - bounds.viewHeightPx - dpToPx(IDLE_NO_IME_BOTTOM_DP)
-        }
+    private fun homePosition(): OverlayPosition = idleDockPosition(
+        edge = appearancePrefs.dockedEdge,
+        yFraction = if (isLandscape()) appearancePrefs.landscapeYFraction else appearancePrefs.portraitYFraction,
+        keyboardHeightPx = keyboardHeight,
+        idleBounds = idleBubbleBounds(),
+        // Keeps the bubble clear of messaging app Send/voice buttons (Signal, WhatsApp, Telegram).
+        aboveKeyboardGapPx = dpToPx(ABOVE_IME_GAP_DP),
+        noKeyboardInsetPx = dpToPx(IDLE_NO_IME_BOTTOM_DP),
+    )
 
-        val savedFraction = if (isLandscape()) {
-            appearancePrefs.landscapeYFraction
-        } else {
-            appearancePrefs.portraitYFraction
-        }
-        val savedY = savedFraction?.let { frac ->
-            (bounds.minY + frac * (bounds.maxY - bounds.minY)).toInt()
-        }
+    private fun idleBubbleBounds(): OverlayBounds = overlayBounds(
+        viewWidthPx = dpToPx(OverlayMetrics.idleTouchTargetDp(appearancePrefs.size)) +
+            2 * dpToPx(OverlayMetrics.SHADOW_HORIZONTAL_DP),
+        viewHeightPx = dpToPx(OverlayMetrics.idleTouchTargetDp(appearancePrefs.size)) +
+            dpToPx(OverlayMetrics.SHADOW_TOP_DP) + dpToPx(OverlayMetrics.SHADOW_BOTTOM_DP),
+    )
 
-        // Respect the user's persisted Y unless the soft keyboard would cover the bubble.
-        val maxAboveIme = if (imeTop != null) imeTop - bounds.viewHeightPx else bounds.maxY.toInt()
-        val preferredY = savedY?.let { y ->
-            if (imeTop != null && y > maxAboveIme) maxAboveIme else y
-        } ?: aboveImeY
-
-        return x to preferredY.coerceIn(bounds.minY.toInt(), bounds.maxY.toInt())
+    /** Bounds for the window at its current size, or the idle bubble's before its first layout. */
+    private fun measuredBounds(): OverlayBounds {
+        val host = overlayHost?.takeIf { it.width > 0 && it.height > 0 } ?: return idleBubbleBounds()
+        return overlayBounds(host.width, host.height)
     }
 
-    private fun currentOverlayBounds(
-        viewWidthOverride: Int? = null,
-        viewHeightOverride: Int? = null,
-    ): OverlayBounds {
+    private fun overlayBounds(viewWidthPx: Int, viewHeightPx: Int): OverlayBounds {
         val (screenW, screenH) = screenSizePx()
-        val viewW = viewWidthOverride ?: overlayHost?.width?.takeIf { it > 0 } ?: dpToPx(ESTIMATED_IDLE_WIDTH_DP)
-        val viewH = viewHeightOverride ?: overlayHost?.height?.takeIf { it > 0 } ?: dpToPx(ESTIMATED_IDLE_HEIGHT_DP)
         val (topSafe, bottomSafe) = safeVerticalInsetsPx()
         val (leftSafe, rightSafe) = safeHorizontalInsetsPx()
         return OverlayBounds(
             screenWidthPx = screenW,
             screenHeightPx = screenH,
-            viewWidthPx = viewW,
-            viewHeightPx = viewH,
-            edgeMarginPx = dpToPx(DEFAULT_EDGE_MARGIN_DP),
+            viewWidthPx = viewWidthPx,
+            viewHeightPx = viewHeightPx,
             topSafePx = topSafe,
             bottomSafePx = bottomSafe,
             leftSafePx = leftSafe,
@@ -1591,54 +1353,6 @@ class FloatingDictationService :
             ).toLong().coerceAtLeast(baseMs.toLong())
         } else {
             baseMs.toLong()
-        }
-    }
-
-    private fun startSpringAnimation(
-        fromX: Float,
-        fromY: Float,
-        toX: Float,
-        toY: Float,
-        velocityX: Float = 0f,
-        velocityY: Float = 0f,
-    ) {
-        if (isReduceMotionEnabled(this)) {
-            stopSpringAnimation()
-            spring.snapTo(toX, toY)
-            val host = overlayHost
-            val params = overlayParams
-            if (host != null && params != null) {
-                val (nextX, nextY) = spring.roundedPosition()
-                val bounds = currentOverlayBounds()
-                if (applyWindowCoordinates(params, nextX, nextY, bounds)) {
-                    try {
-                        windowManager.updateViewLayout(host, params)
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-            return
-        }
-        spring.animateTo(
-            fromX = fromX,
-            fromY = fromY,
-            toX = toX,
-            toY = toY,
-            velocityX = velocityX,
-            velocityY = velocityY,
-        )
-        if (!springRunning) {
-            springRunning = true
-            lastSpringFrameNanos = 0L
-            Choreographer.getInstance().postFrameCallback(springFrameCallback)
-        }
-    }
-
-    private fun stopSpringAnimation() {
-        if (springRunning) {
-            springRunning = false
-            lastSpringFrameNanos = 0L
-            Choreographer.getInstance().removeFrameCallback(springFrameCallback)
         }
     }
 
@@ -1734,232 +1448,203 @@ class FloatingDictationService :
      * - Short tap (<350 ms, no drag) -> passes through to Compose `onClick` (hands-free lock)
      * - Press-and-hold (>=350 ms inside interactive surface) -> push-to-talk with live slide gestures
      *   (release = send, slide up + release = lock hands-free, slide inward + release = cancel)
-     * - Drag past touch slop -> smooth 1:1 reposition starting on frame 1 + flick momentum / snooze
+     * - Drag past touch slop -> reposition with flick momentum / snooze
+     *
+     * The overlay follows the finger from the first pixel, before anything is recognized. Touch slop
+     * only decides what letting go means, so it is never felt as a dead zone or a jump: under it, the
+     * overlay settles back as if tapped; past it, the overlay stays where it was dragged.
+     *
+     * Every [onGrab] is followed by exactly one [onLetGo] or [onDragEnd], unless the window goes away.
      */
+    @SuppressLint("ViewConstructor")
     private class DraggableOverlayHost(
         context: Context,
-        private val interactiveInsetsPx: Rect,
         private val canDrag: () -> Boolean,
         private val canHoldToTalk: () -> Boolean,
         private val onHoldStart: () -> Unit,
         private val onHoldMove: (dxPx: Float, dyPx: Float) -> Unit,
         private val onHoldRelease: (canceled: Boolean) -> Unit,
+        private val onGrab: () -> Unit,
+        private val onMoveBy: (dxPx: Float, dyPx: Float) -> Unit,
+        private val onLetGo: () -> Unit,
         private val onDragStart: () -> Unit,
-        private val onDragBy: (dx: Int, dy: Int) -> Unit,
         private val onDragEnd: (velocityX: Float, velocityY: Float, canceled: Boolean) -> Unit,
     ) : FrameLayout(context) {
+        private enum class Touch {
+            /** No finger down, or one that only the content cares about. */
+            None,
+
+            /** A finger is still down, but what it was doing is over; nothing may react to it. */
+            Ignored,
+
+            /** Following the finger, but it could still turn out to be a tap or a hold. */
+            Pressed,
+            Dragging,
+            Talking,
+            ;
+
+            /** Whether the content must not see this touch. */
+            val isClaimed: Boolean
+                get() = this == Ignored || this == Dragging || this == Talking
+        }
+
         private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
         private val holdHandler = Handler(Looper.getMainLooper())
+        private var touch = Touch.None
         private var velocityTracker: VelocityTracker? = null
         private var activePointerId = MotionEvent.INVALID_POINTER_ID
         private var downRawX = 0f
         private var downRawY = 0f
-        private var dragOriginRawX = 0f
-        private var dragOriginRawY = 0f
-        private var dragging = false
-        private var holdingToTalk = false
-        private var touchDownActive = false
 
         private val holdRunnable = Runnable {
-            if (touchDownActive && !dragging && canHoldToTalk()) {
-                holdingToTalk = true
+            if (touch == Touch.Pressed && canHoldToTalk()) {
+                touch = Touch.Talking
+                onLetGo()
                 onHoldStart()
             }
         }
 
-        private fun isInsideInteractiveArea(localX: Float, localY: Float): Boolean {
-            if (width <= 0 || height <= 0) return true
-            val minX = interactiveInsetsPx.left.toFloat().coerceAtMost(width / 2f)
-            val maxX = (width - interactiveInsetsPx.right).toFloat().coerceAtLeast(minX)
-            val minY = interactiveInsetsPx.top.toFloat().coerceAtMost(height / 2f)
-            val maxY = (height - interactiveInsetsPx.bottom).toFloat().coerceAtLeast(minY)
-            return localX in minX..maxX && localY in minY..maxY
+        /** Ends a drag in progress as if it never happened. Hold-to-talk carries on. */
+        fun cancelDrag() {
+            if (touch != Touch.Pressed && touch != Touch.Dragging) return
+            finish(canceled = true)
+            touch = Touch.Ignored
         }
 
-        private fun trackRawPointer(ev: MotionEvent, pointerIndex: Int, action: Int) {
-            val tracker = velocityTracker ?: return
-            val rawX = ev.getRawX(pointerIndex)
-            val rawY = ev.getRawY(pointerIndex)
-            val sample = MotionEvent.obtain(ev.downTime, ev.eventTime, action, rawX, rawY, 0)
-            tracker.addMovement(sample)
-            sample.recycle()
+        /**
+         * Compose asks for this as soon as anything inside consumes a movement. Going along with it
+         * would hide the rest of the touch, so the overlay would never learn that it was let go.
+         */
+        override fun requestDisallowInterceptTouchEvent(disallowIntercept: Boolean) = Unit
+
+        override fun onDetachedFromWindow() {
+            super.onDetachedFromWindow()
+            holdHandler.removeCallbacks(holdRunnable)
+            touch = Touch.None
+            recycleTracker()
+        }
+
+        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+            val wasClaimed = touch.isClaimed
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                begin(ev)
+                return touch.isClaimed
+            }
+            follow(ev)
+            return wasClaimed || touch.isClaimed
+        }
+
+        override fun onTouchEvent(event: MotionEvent): Boolean {
+            // Intercepting already saw this one. Claim touches that miss everything clickable, such as
+            // in the shadow margins, so that drags can start there too.
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) return touch != Touch.None
+            follow(event)
+            return true
+        }
+
+        private fun begin(ev: MotionEvent) {
+            // The previous touch should have ended long ago, but nothing may stay held if it did not.
+            if (touch != Touch.None) finish(canceled = true)
+            if (!canDrag()) return
+
+            touch = Touch.Pressed
+            activePointerId = ev.getPointerId(0)
+            downRawX = ev.getRawX(0)
+            downRawY = ev.getRawY(0)
+            velocityTracker = VelocityTracker.obtain()
+            trackVelocity(ev, 0)
+            onGrab()
+            if (canHoldToTalk() && isOnContent(ev)) {
+                holdHandler.postDelayed(holdRunnable, HOLD_TO_TALK_MS)
+            }
+        }
+
+        private fun follow(ev: MotionEvent) {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_MOVE -> moveTo(ev)
+                MotionEvent.ACTION_POINTER_UP -> handOver(ev)
+                MotionEvent.ACTION_UP -> finish(canceled = false)
+                MotionEvent.ACTION_CANCEL -> finish(canceled = true)
+            }
+        }
+
+        private fun moveTo(ev: MotionEvent) {
+            if (touch == Touch.None || touch == Touch.Ignored) return
+            val pointerIndex = ev.findPointerIndex(activePointerId)
+            if (pointerIndex < 0) return
+            val dx = ev.getRawX(pointerIndex) - downRawX
+            val dy = ev.getRawY(pointerIndex) - downRawY
+            if (touch == Touch.Talking) {
+                onHoldMove(dx, dy)
+                return
+            }
+            trackVelocity(ev, pointerIndex)
+            if (touch == Touch.Pressed && hypot(dx, dy) > touchSlop) {
+                holdHandler.removeCallbacks(holdRunnable)
+                touch = Touch.Dragging
+                onDragStart()
+            }
+            onMoveBy(dx, dy)
+        }
+
+        /** Carries on with another finger when the one being followed lifts first. */
+        private fun handOver(ev: MotionEvent) {
+            val liftedIndex = ev.actionIndex
+            if (ev.getPointerId(liftedIndex) != activePointerId) return
+            val nextIndex = if (liftedIndex == 0) 1 else 0
+            if (nextIndex >= ev.pointerCount) return
+            downRawX += ev.getRawX(nextIndex) - ev.getRawX(liftedIndex)
+            downRawY += ev.getRawY(nextIndex) - ev.getRawY(liftedIndex)
+            activePointerId = ev.getPointerId(nextIndex)
+            velocityTracker?.clear()
+        }
+
+        private fun finish(canceled: Boolean) {
+            holdHandler.removeCallbacks(holdRunnable)
+            val ended = touch
+            touch = Touch.None
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            var velocityX = 0f
+            var velocityY = 0f
+            velocityTracker?.takeIf { ended == Touch.Dragging && !canceled }?.let { tracker ->
+                tracker.computeCurrentVelocity(1000)
+                velocityX = tracker.xVelocity
+                velocityY = tracker.yVelocity
+            }
+            recycleTracker()
+            when (ended) {
+                Touch.None, Touch.Ignored -> Unit
+                Touch.Pressed -> onLetGo()
+                Touch.Dragging -> onDragEnd(velocityX, velocityY, canceled)
+                Touch.Talking -> onHoldRelease(canceled)
+            }
+        }
+
+        private fun isOnContent(ev: MotionEvent): Boolean {
+            val density = resources.displayMetrics.density
+            return ev.x >= OverlayMetrics.SHADOW_HORIZONTAL_DP * density &&
+                ev.x <= width - OverlayMetrics.SHADOW_HORIZONTAL_DP * density &&
+                ev.y >= OverlayMetrics.SHADOW_TOP_DP * density &&
+                ev.y <= height - OverlayMetrics.SHADOW_BOTTOM_DP * density
+        }
+
+        /** Velocity has to be measured on screen, because the window moves along with the finger. */
+        private fun trackVelocity(ev: MotionEvent, pointerIndex: Int) {
+            val onScreen = MotionEvent.obtain(
+                ev.downTime,
+                ev.eventTime,
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN) MotionEvent.ACTION_DOWN else MotionEvent.ACTION_MOVE,
+                ev.getRawX(pointerIndex),
+                ev.getRawY(pointerIndex),
+                0,
+            )
+            velocityTracker?.addMovement(onScreen)
+            onScreen.recycle()
         }
 
         private fun recycleTracker() {
             velocityTracker?.recycle()
             velocityTracker = null
-        }
-
-        private fun cancelHoldTimer() {
-            holdHandler.removeCallbacks(holdRunnable)
-        }
-
-        private fun resetGestureState() {
-            cancelHoldTimer()
-            touchDownActive = false
-            dragging = false
-            holdingToTalk = false
-            activePointerId = MotionEvent.INVALID_POINTER_ID
-            recycleTracker()
-        }
-
-        private fun handlePointerUp(ev: MotionEvent) {
-            val pointerIndex = ev.actionIndex
-            val pointerId = ev.getPointerId(pointerIndex)
-            if (pointerId != activePointerId) return
-            val newIndex = if (pointerIndex == 0) 1 else 0
-            if (newIndex >= ev.pointerCount) return
-            val oldRawX = ev.getRawX(pointerIndex)
-            val oldRawY = ev.getRawY(pointerIndex)
-            val newRawX = ev.getRawX(newIndex)
-            val newRawY = ev.getRawY(newIndex)
-            downRawX += (newRawX - oldRawX)
-            downRawY += (newRawY - oldRawY)
-            dragOriginRawX += (newRawX - oldRawX)
-            dragOriginRawY += (newRawY - oldRawY)
-            activePointerId = ev.getPointerId(newIndex)
-            velocityTracker?.clear()
-        }
-
-        private fun beginDragIfPastSlop(rawX: Float, rawY: Float): Boolean {
-            val dx = rawX - downRawX
-            val dy = rawY - downRawY
-            if (!dragging && canDrag() && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
-                cancelHoldTimer()
-                dragging = true
-                dragOriginRawX = downRawX
-                dragOriginRawY = downRawY
-                onDragStart()
-                onDragBy((rawX - dragOriginRawX).toInt(), (rawY - dragOriginRawY).toInt())
-                return true
-            }
-            return false
-        }
-
-        private fun finishTouch(canceled: Boolean) {
-            cancelHoldTimer()
-            touchDownActive = false
-            if (holdingToTalk) {
-                holdingToTalk = false
-                activePointerId = MotionEvent.INVALID_POINTER_ID
-                recycleTracker()
-                onHoldRelease(canceled)
-                return
-            }
-            if (dragging) {
-                dragging = false
-                activePointerId = MotionEvent.INVALID_POINTER_ID
-                var vx = 0f
-                var vy = 0f
-                if (!canceled) {
-                    val tracker = velocityTracker
-                    if (tracker != null) {
-                        tracker.computeCurrentVelocity(1000)
-                        vx = tracker.xVelocity
-                        vy = tracker.yVelocity
-                    }
-                }
-                recycleTracker()
-                onDragEnd(vx, vy, canceled)
-                return
-            }
-            activePointerId = MotionEvent.INVALID_POINTER_ID
-            recycleTracker()
-        }
-
-        override fun onDetachedFromWindow() {
-            super.onDetachedFromWindow()
-            resetGestureState()
-        }
-
-        override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    recycleTracker()
-                    cancelHoldTimer()
-                    velocityTracker = VelocityTracker.obtain()
-                    activePointerId = ev.getPointerId(0)
-                    downRawX = ev.getRawX(0)
-                    downRawY = ev.getRawY(0)
-                    trackRawPointer(ev, 0, MotionEvent.ACTION_DOWN)
-                    dragging = false
-                    holdingToTalk = false
-                    touchDownActive = true
-                    if (canHoldToTalk() && isInsideInteractiveArea(ev.x, ev.y)) {
-                        holdHandler.postDelayed(holdRunnable, HOLD_TO_TALK_MS)
-                    }
-                }
-                MotionEvent.ACTION_POINTER_UP -> {
-                    handlePointerUp(ev)
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val idx = ev.findPointerIndex(activePointerId)
-                    if (idx < 0) return false
-                    val rawX = ev.getRawX(idx)
-                    val rawY = ev.getRawY(idx)
-                    if (holdingToTalk) {
-                        onHoldMove(rawX - downRawX, rawY - downRawY)
-                        return true
-                    }
-                    trackRawPointer(ev, idx, MotionEvent.ACTION_MOVE)
-                    if (beginDragIfPastSlop(rawX, rawY)) {
-                        return true
-                    }
-                }
-                MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_CANCEL,
-                -> {
-                    val wasClaimed = holdingToTalk || dragging
-                    finishTouch(canceled = ev.actionMasked == MotionEvent.ACTION_CANCEL)
-                    return wasClaimed
-                }
-            }
-            return false
-        }
-
-        override fun onTouchEvent(event: MotionEvent): Boolean {
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    // Claim touches that miss clickable child surfaces (such as shadow margins or
-                    // non-clickable pill chrome) when draggable so drags never drop and timers
-                    // never leak.
-                    if (canDrag() || holdingToTalk) {
-                        return true
-                    }
-                    resetGestureState()
-                    return false
-                }
-                MotionEvent.ACTION_POINTER_UP -> {
-                    handlePointerUp(event)
-                    return true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val idx = event.findPointerIndex(activePointerId)
-                    if (idx < 0) return dragging || holdingToTalk
-                    val rawX = event.getRawX(idx)
-                    val rawY = event.getRawY(idx)
-                    if (holdingToTalk) {
-                        onHoldMove(rawX - downRawX, rawY - downRawY)
-                        return true
-                    }
-                    trackRawPointer(event, idx, MotionEvent.ACTION_MOVE)
-                    if (dragging) {
-                        onDragBy((rawX - dragOriginRawX).toInt(), (rawY - dragOriginRawY).toInt())
-                        return true
-                    }
-                    if (beginDragIfPastSlop(rawX, rawY)) {
-                        return true
-                    }
-                    return touchDownActive
-                }
-                MotionEvent.ACTION_UP,
-                MotionEvent.ACTION_CANCEL,
-                -> {
-                    finishTouch(canceled = event.actionMasked == MotionEvent.ACTION_CANCEL)
-                    return true
-                }
-            }
-            return super.onTouchEvent(event)
         }
     }
 
@@ -1981,13 +1666,10 @@ class FloatingDictationService :
         const val PTT_CANCEL_THRESHOLD_DP = 64
         const val SNOOZE_BAND_HEIGHT_DP = 132
         const val SNOOZE_MAX_FLICK_SPEED_PX_PER_SEC = 1400.0
-        const val DEFAULT_EDGE_MARGIN_DP = 0
         const val ABOVE_IME_GAP_DP = 68
         const val MIN_SAFE_INSET_DP = 12
         const val TOP_SAFE_CLEARANCE_DP = 44
         const val BOTTOM_SAFE_CLEARANCE_DP = 56
         const val IDLE_NO_IME_BOTTOM_DP = 112
-        const val ESTIMATED_IDLE_WIDTH_DP = 80
-        const val ESTIMATED_IDLE_HEIGHT_DP = 86
     }
 }

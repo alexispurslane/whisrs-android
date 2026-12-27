@@ -42,6 +42,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.TransformOrigin
@@ -71,11 +72,14 @@ import dev.alexispurslane.whisrs.core.PushToTalkGesture
 import dev.alexispurslane.whisrs.core.SessionState
 import dev.alexispurslane.whisrs.core.SnoozeDuration
 
-/** Shared shadow-buffer insets between [FloatingBubbleUi] and [FloatingDictationService]. */
+/** Overlay dimensions shared between [FloatingBubbleUi] and [FloatingDictationService]. */
 internal object OverlayMetrics {
     const val SHADOW_HORIZONTAL_DP = 16
     const val SHADOW_TOP_DP = 16
     const val SHADOW_BOTTOM_DP = 22
+
+    /** Side length of the idle bubble's touch target: at least 48 dp, even around a smaller squircle. */
+    fun idleTouchTargetDp(size: BubbleSize): Int = maxOf(48, size.visualDp)
 }
 
 private val FLOATING_WAVEFORM_WEIGHTS = floatArrayOf(
@@ -108,8 +112,11 @@ fun FloatingBubbleUi(
     onSnooze: () -> Unit = {},
 ) {
     val haptics = LocalHapticFeedback.current
-    val edgeAlignment = if (dockedEdge == DockedEdge.RIGHT) Alignment.CenterEnd else Alignment.CenterStart
-    val columnHorizontalAlignment = if (dockedEdge == DockedEdge.RIGHT) Alignment.End else Alignment.Start
+    // The window is anchored by its docked bottom corner, so everything inside lines up with it too.
+    val dockedCorner = if (dockedEdge == DockedEdge.RIGHT) Alignment.BottomEnd else Alignment.BottomStart
+    // Which side of the pill Confirm is on. Stays as it was when the pill opened, even if that gets
+    // dropped by the other edge: buttons must not swap places while someone is reaching for one.
+    val confirmEdge = remember(state is BubbleOverlayState.Ready) { dockedEdge }
 
     // Cap drag scale tightly on wide recording bars so elevated shadows stay inside the 16 dp buffer.
     val targetDragScale = when {
@@ -128,6 +135,12 @@ fun FloatingBubbleUi(
             )
         },
         label = "overlayDragScale",
+    )
+    // Rows inside the pill have different widths. They glide over when it is dropped by the other edge.
+    val towardDockedEdge by animateFloatAsState(
+        targetValue = if (dockedEdge == DockedEdge.RIGHT) 1f else -1f,
+        animationSpec = if (reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow),
+        label = "overlayRowAlignment",
     )
     val elevation by animateDpAsState(
         targetValue = if (isDragging) 10.dp else 4.dp,
@@ -152,7 +165,7 @@ fun FloatingBubbleUi(
         // hardware layer, the layer bounds encompass the full transparent shadow margin instead of
         // slicing the elevated surface's shadow into a sharp square bounding box.
         Box(
-            contentAlignment = edgeAlignment,
+            contentAlignment = dockedCorner,
             modifier = Modifier
                 .graphicsLayer {
                     clip = false
@@ -182,8 +195,8 @@ fun FloatingBubbleUi(
                 )
                 is BubbleOverlayState.Recording -> ActiveRecordingOverlay(
                     recording = state,
-                    dockedEdge = dockedEdge,
-                    horizontalAlignment = columnHorizontalAlignment,
+                    dockedEdge = confirmEdge,
+                    horizontalAlignment = BiasAlignment.Horizontal(towardDockedEdge),
                     elevation = elevation,
                     pushToTalkGesture = pushToTalkGesture,
                     reduceMotion = reduceMotion,
@@ -324,7 +337,7 @@ private fun IdleBubbleButton(
     onToggleEdge: () -> Unit,
     onSnooze: () -> Unit,
 ) {
-    val hitTargetSize = maxOf(48, bubbleSize.visualDp).dp
+    val hitTargetSize = OverlayMetrics.idleTouchTargetDp(bubbleSize).dp
     val visualSize = bubbleSize.visualDp.dp
     val iconSize = bubbleSize.iconDp.dp
     val cornerShape = RoundedCornerShape(if (bubbleSize == BubbleSize.Compact) 14.dp else 16.dp)

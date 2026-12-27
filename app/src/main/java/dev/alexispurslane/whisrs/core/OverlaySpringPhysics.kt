@@ -2,62 +2,6 @@ package dev.alexispurslane.whisrs.core
 
 import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.roundToInt
-
-/** Screen edge where the idle floating bubble prefers to dock. */
-enum class DockedEdge {
-    LEFT,
-    RIGHT,
-}
-
-/** Screen bounds and safe insets in pixels for clamping and snapping the floating overlay. */
-data class OverlayBounds(
-    val screenWidthPx: Int,
-    val screenHeightPx: Int,
-    val viewWidthPx: Int,
-    val viewHeightPx: Int,
-    val edgeMarginPx: Int,
-    val topSafePx: Int,
-    val bottomSafePx: Int,
-    val leftSafePx: Int = 0,
-    val rightSafePx: Int = 0,
-) {
-    init {
-        require(screenWidthPx >= 0) { "screenWidthPx must be non-negative" }
-        require(screenHeightPx >= 0) { "screenHeightPx must be non-negative" }
-        require(viewWidthPx >= 0) { "viewWidthPx must be non-negative" }
-        require(viewHeightPx >= 0) { "viewHeightPx must be non-negative" }
-        require(edgeMarginPx >= 0) { "edgeMarginPx must be non-negative" }
-        require(topSafePx >= 0) { "topSafePx must be non-negative" }
-        require(bottomSafePx >= 0) { "bottomSafePx must be non-negative" }
-        require(leftSafePx >= 0) { "leftSafePx must be non-negative" }
-        require(rightSafePx >= 0) { "rightSafePx must be non-negative" }
-    }
-    val minX: Float
-        get() = (leftSafePx + edgeMarginPx).coerceAtMost(maxXRaw).toFloat()
-
-    val maxX: Float
-        get() = (screenWidthPx - viewWidthPx - rightSafePx - edgeMarginPx).coerceAtLeast(minXRaw).toFloat()
-
-    val minY: Float
-        get() = topSafePx.toFloat()
-
-    val maxY: Float
-        get() = (screenHeightPx - viewHeightPx - bottomSafePx).coerceAtLeast(topSafePx).toFloat()
-
-    private val minXRaw: Int
-        get() = (leftSafePx + edgeMarginPx).coerceAtMost((screenWidthPx - viewWidthPx).coerceAtLeast(0))
-
-    private val maxXRaw: Int
-        get() = (screenWidthPx - viewWidthPx).coerceAtLeast(0)
-}
-
-/** Target coordinates and chosen dock edge after a user releases a drag gesture. */
-data class SnapTarget(
-    val x: Float,
-    val y: Float,
-    val edge: DockedEdge,
-)
 
 /**
  * Pure 2D damped harmonic spring integrator for smooth, bouncy floating-bubble movement.
@@ -124,19 +68,6 @@ class OverlaySpringPhysics(
         targetY = toY.finiteOrZero()
     }
 
-    /**
-     * Translates both current position and target by `(dx, dy)` while preserving velocity so a
-     * right-anchored window width change never makes an active spring jump backward.
-     */
-    fun shiftOrigin(dx: Float, dy: Float) {
-        val safeDx = dx.finiteOrZero()
-        val safeDy = dy.finiteOrZero()
-        x += safeDx
-        y += safeDy
-        targetX += safeDx
-        targetY += safeDy
-    }
-
     /** Returns `true` when both axes are within rest tolerances of the target. */
     fun isSettled(): Boolean =
         abs(targetX - x) <= POSITION_EPSILON_PX &&
@@ -173,62 +104,15 @@ class OverlaySpringPhysics(
         return true
     }
 
-    /** Returns rounded pixel coordinates ready for `WindowManager.LayoutParams`. */
-    fun roundedPosition(): Pair<Int, Int> = x.roundToInt() to y.roundToInt()
-
     companion object {
         const val DEFAULT_STIFFNESS: Float = 380f
         const val DEFAULT_DAMPING_RATIO: Float = 0.80f
         const val MAX_VELOCITY_PX_PER_SEC: Float = 5500f
-        const val FLICK_PROJECTION_SECONDS: Float = 0.14f
         private const val POSITION_EPSILON_PX: Float = 0.5f
         private const val VELOCITY_EPSILON_PX_PER_SEC: Float = 10f
         private const val MAX_FRAME_DT_SECONDS: Float = 0.05f
         private const val MAX_SUBSTEP_SECONDS: Float = 0.008f
         private const val MAX_SUBSTEPS: Int = 8
-
-        /**
-         * Computes the spring release target for a dragged overlay.
-         *
-         * When [snapToHorizontalEdge] is `true` (idle bubble), flick velocity biases whether the
-         * bubble snaps to the left or right screen edge like Wispr Flow / Android Bubbles.
-         * When `false` (active recording pill), the pill glides smoothly with flick momentum and
-         * stays where placed within safe bounds.
-         */
-        fun planReleaseTarget(
-            currentX: Float,
-            currentY: Float,
-            velocityX: Float,
-            velocityY: Float,
-            bounds: OverlayBounds,
-            snapToHorizontalEdge: Boolean,
-        ): SnapTarget {
-            val safeX = currentX.finiteOrZero()
-            val safeY = currentY.finiteOrZero()
-            val safeVx = velocityX.finiteOrZero().coerceIn(-MAX_VELOCITY_PX_PER_SEC, MAX_VELOCITY_PX_PER_SEC)
-            val safeVy = velocityY.finiteOrZero().coerceIn(-MAX_VELOCITY_PX_PER_SEC, MAX_VELOCITY_PX_PER_SEC)
-            val projectedX = safeX + safeVx * FLICK_PROJECTION_SECONDS
-            val projectedY = safeY + safeVy * FLICK_PROJECTION_SECONDS
-            val clampedY = projectedY.coerceIn(bounds.minY, bounds.maxY)
-
-            val centerX = projectedX + bounds.viewWidthPx / 2f
-            val chosenEdge = if (centerX < bounds.screenWidthPx / 2f) {
-                DockedEdge.LEFT
-            } else {
-                DockedEdge.RIGHT
-            }
-
-            val targetX = if (snapToHorizontalEdge) {
-                when (chosenEdge) {
-                    DockedEdge.LEFT -> bounds.minX
-                    DockedEdge.RIGHT -> bounds.maxX
-                }
-            } else {
-                projectedX.coerceIn(bounds.minX, bounds.maxX)
-            }
-
-            return SnapTarget(x = targetX, y = clampedY, edge = chosenEdge)
-        }
 
         private fun Float.finiteOrZero(): Float = if (isFinite()) this else 0f
     }
