@@ -162,9 +162,14 @@ class FloatingDictationService :
         }
     }
 
-    private val attachSnoozeDropZoneRunnable = Runnable {
+    private val prepareSnoozeDropZoneRunnable = Runnable {
+        if (overlayHost != null) prepareSnoozeDropZone()
+    }
+
+    private val showSnoozeDropZoneRunnable = Runnable {
         if (serviceConnected && isDraggingOverlay && bubbleSession.state is BubbleOverlayState.Ready) {
-            attachSnoozeDropZone()
+            prepareSnoozeDropZone()
+            snoozeZoneView?.visibility = View.VISIBLE
         }
     }
 
@@ -319,6 +324,7 @@ class FloatingDictationService :
             keyboardHeight = measureKeyboardHeight(imeTopPx = null)
             overlayWindow.update { place(homePosition()) }
         }
+        keepSnoozeDropZoneAboveNavigation()
         scheduleFocusRefresh()
     }
 
@@ -1043,9 +1049,9 @@ class FloatingDictationService :
             },
             onDragStart = {
                 isDraggingOverlay = true
-                mainHandler.removeCallbacks(attachSnoozeDropZoneRunnable)
+                mainHandler.removeCallbacks(showSnoozeDropZoneRunnable)
                 if (bubbleSession.state is BubbleOverlayState.Ready) {
-                    mainHandler.postDelayed(attachSnoozeDropZoneRunnable, SNOOZE_ZONE_SHOW_DELAY_MS)
+                    mainHandler.postDelayed(showSnoozeDropZoneRunnable, SNOOZE_ZONE_SHOW_DELAY_MS)
                 }
             },
             onDragEnd = { velocityX, velocityY, canceled ->
@@ -1053,7 +1059,7 @@ class FloatingDictationService :
                 val chosenSlot = hoveredSnoozeSlotIndex
                 overlayWindow.update { letGo() }
                 isDraggingOverlay = false
-                detachSnoozeDropZone()
+                hideSnoozeDropZone()
 
                 if (canceled) {
                     settleOverlay()
@@ -1128,6 +1134,7 @@ class FloatingDictationService :
         try {
             overlayWindow.attach(host, createOverlayParams(), homePosition(), idleBubbleBounds())
             overlayHost = host
+            schedulePrepareSnoozeDropZone()
         } catch (e: Exception) {
             Log.e(TAG, "Failed to attach floating dictation overlay", e)
             if (lifecycleRegistry.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
@@ -1139,9 +1146,17 @@ class FloatingDictationService :
         }
     }
 
-    private fun attachSnoozeDropZone() {
+    private fun schedulePrepareSnoozeDropZone() {
+        mainHandler.removeCallbacks(prepareSnoozeDropZoneRunnable)
+        mainHandler.postDelayed(prepareSnoozeDropZoneRunnable, SNOOZE_ZONE_PREPARE_DELAY_MS)
+    }
+
+    /**
+     * Builds the snooze bar's window, still invisible. Composing it takes long enough to freeze a
+     * drag that is just getting going, so it is done ahead of time while the bubble is resting.
+     */
+    private fun prepareSnoozeDropZone() {
         if (snoozeZoneView != null || !serviceConnected) return
-        val (_, bottomSafe) = safeVerticalInsetsPx()
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -1152,7 +1167,7 @@ class FloatingDictationService :
             PixelFormat.TRANSLUCENT,
         ).apply {
             gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = bottomSafe + dpToPx(8)
+            y = snoozeDropZoneBottomPx()
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 fitInsetsTypes = 0
                 layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
@@ -1160,6 +1175,7 @@ class FloatingDictationService :
         }
 
         val view = ComposeView(this).apply {
+            visibility = View.INVISIBLE
             clipChildren = false
             clipToPadding = false
             setViewTreeLifecycleOwner(this@FloatingDictationService)
@@ -1183,9 +1199,25 @@ class FloatingDictationService :
         }
     }
 
-    private fun detachSnoozeDropZone() {
-        mainHandler.removeCallbacks(attachSnoozeDropZoneRunnable)
+    private fun snoozeDropZoneBottomPx(): Int = safeVerticalInsetsPx().second + dpToPx(8)
+
+    /** Moved rather than rebuilt, because someone may be dragging the bubble onto it right now. */
+    private fun keepSnoozeDropZoneAboveNavigation() {
+        val view = snoozeZoneView ?: return
+        val params = view.layoutParams as? WindowManager.LayoutParams ?: return
+        params.y = snoozeDropZoneBottomPx()
+        windowManager.updateViewLayout(view, params)
+    }
+
+    private fun hideSnoozeDropZone() {
+        mainHandler.removeCallbacks(showSnoozeDropZoneRunnable)
         hoveredSnoozeSlotIndex = null
+        snoozeZoneView?.visibility = View.INVISIBLE
+    }
+
+    private fun detachSnoozeDropZone() {
+        hideSnoozeDropZone()
+        mainHandler.removeCallbacks(prepareSnoozeDropZoneRunnable)
         val view = snoozeZoneView ?: return
         snoozeZoneView = null
         try {
@@ -1683,6 +1715,7 @@ class FloatingDictationService :
         const val FOCUS_REFRESH_DEBOUNCE_MS = 40L
         const val HOLD_TO_TALK_MS = 350L
         const val SNOOZE_ZONE_SHOW_DELAY_MS = 48L
+        const val SNOOZE_ZONE_PREPARE_DELAY_MS = 400L
         const val PTT_LOCK_THRESHOLD_DP = 56
         const val PTT_CANCEL_THRESHOLD_DP = 64
         const val SNOOZE_BAND_HEIGHT_DP = 132
