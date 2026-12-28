@@ -174,6 +174,11 @@ class SettingsStore(context: Context) {
         DictationCoordinator.clearBubbleSnooze()
     }
 
+    /** Changes sides without touching the saved heights. */
+    fun saveBubbleEdge(edge: DockedEdge) {
+        prefs.edit().putString(KEY_BUBBLE_EDGE, edge.name).apply()
+    }
+
     fun saveBubblePlacement(edge: DockedEdge, isLandscape: Boolean, yFraction: Float) {
         val safeFraction = yFraction.finiteOrDefault(0.5f).coerceIn(0f, 1f)
         val key = if (isLandscape) KEY_BUBBLE_Y_LANDSCAPE else KEY_BUBBLE_Y_PORTRAIT

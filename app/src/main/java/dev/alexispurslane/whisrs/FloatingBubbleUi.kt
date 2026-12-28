@@ -1,11 +1,14 @@
 package dev.alexispurslane.whisrs
 
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.indication
@@ -39,14 +42,18 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -54,6 +61,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.liveRegion
@@ -71,12 +79,17 @@ import dev.alexispurslane.whisrs.core.PushToTalkGesture
 import dev.alexispurslane.whisrs.core.SessionState
 import dev.alexispurslane.whisrs.core.SnoozeDuration
 
-/** Shared shadow-buffer insets between [FloatingBubbleUi] and [FloatingDictationService]. */
+/** Overlay dimensions shared between [FloatingBubbleUi] and [FloatingDictationService]. */
 internal object OverlayMetrics {
     const val SHADOW_HORIZONTAL_DP = 16
     const val SHADOW_TOP_DP = 16
     const val SHADOW_BOTTOM_DP = 22
+
+    /** Side length of the idle bubble's touch target: at least 48 dp, even around a smaller squircle. */
+    fun idleTouchTargetDp(size: BubbleSize): Int = maxOf(48, size.visualDp)
 }
+
+private const val COLLAPSE_MS = 220
 
 private val FLOATING_WAVEFORM_WEIGHTS = floatArrayOf(
     0.34f, 0.60f, 0.86f, 1.0f, 0.74f, 1.0f, 0.84f, 0.56f, 0.34f,
@@ -108,8 +121,12 @@ fun FloatingBubbleUi(
     onSnooze: () -> Unit = {},
 ) {
     val haptics = LocalHapticFeedback.current
-    val edgeAlignment = if (dockedEdge == DockedEdge.RIGHT) Alignment.CenterEnd else Alignment.CenterStart
-    val columnHorizontalAlignment = if (dockedEdge == DockedEdge.RIGHT) Alignment.End else Alignment.Start
+    // The window is anchored by its docked bottom corner, so everything inside lines up with it too.
+    val dockedCorner = if (dockedEdge == DockedEdge.RIGHT) Alignment.BottomEnd else Alignment.BottomStart
+    // Which side of the pill Confirm is on. Stays as it was when the pill opened, even if that gets
+    // dropped by the other edge: buttons must not swap places while someone is reaching for one.
+    val confirmEdge = remember(state is BubbleOverlayState.Ready) { dockedEdge }
+    val collapse = rememberCollapse(state, confirmEdge, reduceMotion)
 
     // Cap drag scale tightly on wide recording bars so elevated shadows stay inside the 16 dp buffer.
     val targetDragScale = when {
@@ -128,6 +145,12 @@ fun FloatingBubbleUi(
             )
         },
         label = "overlayDragScale",
+    )
+    // Rows inside the pill have different widths. They glide over when it is dropped by the other edge.
+    val towardDockedEdge by animateFloatAsState(
+        targetValue = if (dockedEdge == DockedEdge.RIGHT) 1f else -1f,
+        animationSpec = if (reduceMotion) snap() else spring(stiffness = Spring.StiffnessMediumLow),
+        label = "overlayRowAlignment",
     )
     val elevation by animateDpAsState(
         targetValue = if (isDragging) 10.dp else 4.dp,
@@ -152,7 +175,7 @@ fun FloatingBubbleUi(
         // hardware layer, the layer bounds encompass the full transparent shadow margin instead of
         // slicing the elevated surface's shadow into a sharp square bounding box.
         Box(
-            contentAlignment = edgeAlignment,
+            contentAlignment = dockedCorner,
             modifier = Modifier
                 .graphicsLayer {
                     clip = false
@@ -168,61 +191,135 @@ fun FloatingBubbleUi(
                     bottom = OverlayMetrics.SHADOW_BOTTOM_DP.dp,
                 ),
         ) {
-            when (state) {
-                is BubbleOverlayState.Ready -> IdleBubbleButton(
-                    dockedEdge = dockedEdge,
-                    elevation = elevation,
-                    bubbleSize = bubbleSize,
-                    onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onStart()
-                    },
-                    onToggleEdge = onToggleEdge,
-                    onSnooze = onSnooze,
-                )
-                is BubbleOverlayState.Recording -> ActiveRecordingOverlay(
-                    recording = state,
-                    dockedEdge = dockedEdge,
-                    horizontalAlignment = columnHorizontalAlignment,
-                    elevation = elevation,
-                    pushToTalkGesture = pushToTalkGesture,
-                    reduceMotion = reduceMotion,
-                    showLivePreview = showLivePreview,
-                    audioLevelProvider = audioLevelProvider,
-                    onConfirm = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onConfirm()
-                    },
-                    onCancel = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onCancel()
-                    },
-                    onPauseOrResume = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onPauseOrResume()
-                    },
-                    onRetry = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onRetry()
-                    },
-                )
-                is BubbleOverlayState.Notice -> NoticePill(
-                    notice = state,
-                    elevation = elevation,
-                    onDismiss = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onDismissNotice()
-                    },
-                    onUndo = {
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        onUndoNotice()
-                    },
-                )
-                is BubbleOverlayState.Hidden -> Unit
+            val content: @Composable (BubbleOverlayState, DockedEdge) -> Unit = { shown, pillConfirmEdge ->
+                when (shown) {
+                    is BubbleOverlayState.Ready -> IdleBubbleButton(
+                        dockedEdge = dockedEdge,
+                        elevation = elevation,
+                        bubbleSize = bubbleSize,
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onStart()
+                        },
+                        onToggleEdge = onToggleEdge,
+                        onSnooze = onSnooze,
+                    )
+                    is BubbleOverlayState.Recording -> ActiveRecordingOverlay(
+                        recording = shown,
+                        dockedEdge = pillConfirmEdge,
+                        horizontalAlignment = BiasAlignment.Horizontal(towardDockedEdge),
+                        elevation = elevation,
+                        pushToTalkGesture = pushToTalkGesture,
+                        reduceMotion = reduceMotion,
+                        showLivePreview = showLivePreview,
+                        audioLevelProvider = audioLevelProvider,
+                        onConfirm = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onConfirm()
+                        },
+                        onCancel = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onCancel()
+                        },
+                        onPauseOrResume = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onPauseOrResume()
+                        },
+                        onRetry = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onRetry()
+                        },
+                    )
+                    is BubbleOverlayState.Notice -> NoticePill(
+                        notice = shown,
+                        elevation = elevation,
+                        onDismiss = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onDismissNotice()
+                        },
+                        onUndo = {
+                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            onUndoNotice()
+                        },
+                    )
+                    is BubbleOverlayState.Hidden -> Unit
+                }
             }
+            if (collapse != null) {
+                Box(Modifier.shrinkingInto(dockedEdge, bubbleSize, collapse.remaining).inert()) {
+                    content(collapse.from, collapse.confirmEdge)
+                }
+            }
+            content(state, confirmEdge)
         }
     }
 }
+
+/** What the overlay showed just before it went idle, while that is still shrinking away. */
+private class Collapse(
+    val from: BubbleOverlayState,
+    val confirmEdge: DockedEdge,
+    /** 1 when the collapse starts, 0 once nothing is left. */
+    val remaining: State<Float>,
+)
+
+/**
+ * Tracks the overlay going from something wide (the recording pill or a notice) to the idle bubble.
+ *
+ * The outgoing content keeps its measured size until it is gone, so the window is resized once, at
+ * the end, when only the bubble in its anchored corner is left to see.
+ */
+@Composable
+private fun rememberCollapse(
+    state: BubbleOverlayState,
+    confirmEdge: DockedEdge,
+    reduceMotion: Boolean,
+): Collapse? {
+    val isIdle = state is BubbleOverlayState.Ready
+    val transition = updateTransition(targetState = isIdle, label = "overlayCollapse")
+    val remaining = transition.animateFloat(
+        transitionSpec = {
+            if (targetState && !reduceMotion) {
+                tween(durationMillis = COLLAPSE_MS, easing = FastOutSlowInEasing)
+            } else {
+                snap()
+            }
+        },
+        label = "overlayCollapseRemaining",
+    ) { idle -> if (idle) 0f else 1f }
+
+    // A plain holder, not snapshot state: nothing should recompose just because this was noted down.
+    val lastWide = remember { arrayOfNulls<Collapse>(1) }
+    if (!isIdle) {
+        lastWide[0] = Collapse(state, confirmEdge, remaining)
+        return null
+    }
+    // Compares states because isRunning only turns true a frame after the target changes.
+    val collapsing = transition.currentState != transition.targetState && !reduceMotion
+    return if (collapsing) lastWide[0] else null
+}
+
+/** Shrinks content toward the center of the idle bubble in the docked bottom corner. */
+private fun Modifier.shrinkingInto(edge: DockedEdge, bubbleSize: BubbleSize, remaining: State<Float>): Modifier =
+    graphicsLayer {
+        clip = false
+        val bubbleCenter = OverlayMetrics.idleTouchTargetDp(bubbleSize).dp.toPx() / 2f
+        val centerX = if (edge == DockedEdge.RIGHT) size.width - bubbleCenter else bubbleCenter
+        transformOrigin = TransformOrigin(
+            pivotFractionX = centerX / size.width.coerceAtLeast(1f),
+            pivotFractionY = (size.height - bubbleCenter) / size.height.coerceAtLeast(1f),
+        )
+        scaleX = remaining.value
+        scaleY = remaining.value
+    }
+
+/** Visible, but out of reach of touch and accessibility services. */
+private fun Modifier.inert(): Modifier = clearAndSetSemantics {}
+    .pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+        }
+    }
 
 /**
  * Bottom 3-slot snooze bar shown only while dragging the idle floating bubble.
@@ -324,7 +421,7 @@ private fun IdleBubbleButton(
     onToggleEdge: () -> Unit,
     onSnooze: () -> Unit,
 ) {
-    val hitTargetSize = maxOf(48, bubbleSize.visualDp).dp
+    val hitTargetSize = OverlayMetrics.idleTouchTargetDp(bubbleSize).dp
     val visualSize = bubbleSize.visualDp.dp
     val iconSize = bubbleSize.iconDp.dp
     val cornerShape = RoundedCornerShape(if (bubbleSize == BubbleSize.Compact) 14.dp else 16.dp)
@@ -879,6 +976,7 @@ private fun ActiveRecordingBar(
         }
     }
 
+    // The pill in the middle gives way first, so a long message never squeezes a button.
     // Mirror button order on the left edge so Confirm stays anchored under the user's thumb
     // rather than placing destructive Cancel directly over the bubble tap point.
     Row(
@@ -894,6 +992,7 @@ private fun ActiveRecordingBar(
                 audioLevelProvider = audioLevelProvider,
                 onPauseOrResume = onPauseOrResume,
                 onRetry = onRetry,
+                modifier = Modifier.weight(1f, fill = false),
             )
             cancelButton()
         } else {
@@ -905,6 +1004,7 @@ private fun ActiveRecordingBar(
                 audioLevelProvider = audioLevelProvider,
                 onPauseOrResume = onPauseOrResume,
                 onRetry = onRetry,
+                modifier = Modifier.weight(1f, fill = false),
             )
             confirmButton()
         }
@@ -919,6 +1019,7 @@ private fun CenterStatusPill(
     audioLevelProvider: () -> Float,
     onPauseOrResume: () -> Unit,
     onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val session = recording.session
     val isFailed = session is SessionState.Failed
@@ -955,7 +1056,7 @@ private fun CenterStatusPill(
         else -> null
     }
 
-    val liveModifier = Modifier
+    val liveModifier = modifier
         .widthIn(min = 128.dp, max = maxPillWidth)
         .semantics {
             if (pillActionDescription != null) {
